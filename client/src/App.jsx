@@ -81,6 +81,21 @@ export default function App() {
   const scanCanvasRef = useRef(null);
   const [scanStream, setScanStream] = useState(null);
 
+  // Sự cố khẩn cấp, Bàn giao ca & Báo cáo tổng kết đêm trực A4
+  const [openIncidents, setOpenIncidents] = useState([]);
+  const [showIncidentModal, setShowIncidentModal] = useState(false);
+  const [incidentPostId, setIncidentPostId] = useState(1);
+  const [incidentScheduleId, setIncidentScheduleId] = useState(null);
+  const [incidentSeverity, setIncidentSeverity] = useState('HIGH');
+  const [incidentDesc, setIncidentDesc] = useState('');
+  const [showHandoverModal, setShowHandoverModal] = useState(false);
+  const [handoverSchedule, setHandoverSchedule] = useState(null);
+  const [handoverNote, setHandoverNote] = useState('Tình hình vọng gác bình thường, không có sự cố.');
+  const [showNightReportModal, setShowNightReportModal] = useState(false);
+  const [reportDate, setReportDate] = useState(new Date().toISOString().split('T')[0]);
+  const [nightReportData, setNightReportData] = useState(null);
+  const [loadingReport, setLoadingReport] = useState(false);
+
   // Camera trực tiếp 24/24 tại vọng & Kho bằng chứng hậu kiểm
   const [selectedLiveCamera, setSelectedLiveCamera] = useState(null);
   const [liveFeeds, setLiveFeeds] = useState({});
@@ -268,6 +283,99 @@ export default function App() {
     } catch (e) {}
   };
 
+  const fetchOpenIncidents = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/incidents?status=OPEN`);
+      if (res.ok) {
+        const data = await res.json();
+        setOpenIncidents(data);
+        if (data.length > 0 && currentUser?.role === 'ADMIN') {
+          playAlertBeep();
+        }
+      }
+    } catch (e) {}
+  };
+
+  const submitIncidentReport = async (e) => {
+    e.preventDefault();
+    if (!incidentDesc.trim()) return alert('Vui lòng nhập nội dung sự cố!');
+    try {
+      const res = await fetch(`${API_BASE}/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          post_id: incidentPostId,
+          schedule_id: incidentScheduleId,
+          student_id: currentUser?.student_id || null,
+          reporter_name: `${currentUser?.full_name || 'Học viên'} (${currentUser?.student_code || ''})`,
+          severity: incidentSeverity,
+          description: incidentDesc.trim()
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.error || 'Lỗi gửi báo động!');
+      alert(data.message);
+      setShowIncidentModal(false);
+      setIncidentDesc('');
+      fetchOpenIncidents();
+    } catch (err) {
+      alert('Lỗi kết nối khi gửi báo động sự cố!');
+    }
+  };
+
+  const resolveIncident = async (id) => {
+    try {
+      const res = await fetch(`${API_BASE}/incidents/${id}/resolve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resolved_by: currentUser?.full_name || 'Trực Ban Đơn Vị' })
+      });
+      if (res.ok) {
+        fetchOpenIncidents();
+      }
+    } catch (e) {}
+  };
+
+  const submitHandover = async (e) => {
+    e.preventDefault();
+    if (!handoverSchedule) return;
+    try {
+      const res = await fetch(`${API_BASE}/schedules/${handoverSchedule.id}/handover`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ handover_note: handoverNote })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.error || 'Lỗi bàn giao ca!');
+      alert(data.message);
+      // Nếu đang phát camera ở vọng này thì tự động tắt khi kết thúc ca
+      if (broadcastingPostId === handoverSchedule.post_id) {
+        stopBroadcast();
+      }
+      setShowHandoverModal(false);
+      setHandoverSchedule(null);
+      fetchSchedules();
+      if (currentUser?.student_id) fetchMySchedules(currentUser.student_id);
+    } catch (err) {
+      alert('Lỗi kết nối khi bàn giao ca!');
+    }
+  };
+
+  const openNightReport = async (dateVal = reportDate) => {
+    setLoadingReport(true);
+    setShowNightReportModal(true);
+    try {
+      const res = await fetch(`${API_BASE}/reports/night-summary?date=${dateVal}`);
+      if (res.ok) {
+        setNightReportData(await res.json());
+      }
+    } catch (e) {
+      alert('Không thể tải báo cáo đêm trực!');
+    } finally {
+      setLoadingReport(false);
+    }
+  };
+
   const fetchEvidenceLogs = async (postFilter = evidencePostFilter) => {
     try {
       const q = postFilter && postFilter !== 'ALL' ? `?post_id=${postFilter}&limit=60` : '?limit=60';
@@ -326,9 +434,13 @@ export default function App() {
 
   useEffect(() => {
     fetchLiveFeeds();
-    const interval = setInterval(fetchLiveFeeds, 1000);
+    fetchOpenIncidents();
+    const interval = setInterval(() => {
+      fetchLiveFeeds();
+      fetchOpenIncidents();
+    }, 3000);
     return () => clearInterval(interval);
-  }, []);
+  }, [currentUser]);
 
 
   useEffect(() => {
@@ -898,7 +1010,63 @@ export default function App() {
 
       {/* BODY */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
-        
+
+        {/* BIỂU NGỮ BÁO ĐỘNG SỰ CỐ KHẨN CẤP (HIỂN THỊ TỨC THÌ TRÊN MÀN HÌNH TRỰC BAN) */}
+        {isAdmin && openIncidents.length > 0 && (
+          <div className="bg-red-700 text-white p-4 rounded-2xl shadow-xl border-2 border-red-400 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-6 h-6 text-amber-300 animate-bounce flex-shrink-0" />
+                <h3 className="font-extrabold text-sm sm:text-base uppercase tracking-wide">
+                  🚨 BÁO ĐỘNG SỰ CỐ KHẨN CẤP TẠI VỌNG GÁC ({openIncidents.length})
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAlertSoundEnabled(v => !v)}
+                className="bg-red-900 hover:bg-red-950 text-xs px-3 py-1 rounded-lg font-semibold cursor-pointer"
+              >
+                {alertSoundEnabled ? '🔊 Tắt còi' : '🔇 Bật còi'}
+              </button>
+            </div>
+            <div className="space-y-2">
+              {openIncidents.map(inc => (
+                <div key={inc.id} className="bg-black/30 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="inline-block bg-amber-400 text-slate-950 font-extrabold px-2 py-0.5 rounded mr-2">
+                      {inc.post_name}
+                    </span>
+                    <span className="font-bold text-white">{inc.description}</span>
+                    <p className="text-[11px] text-red-100 mt-1">
+                      Người báo: <b>{inc.reporter_name}</b> • Thời gian: {inc.created_at ? new Date(inc.created_at).toLocaleString('vi-VN') : ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCurrentTab('live-camera');
+                        const targetPost = posts.find(p => p.id === inc.post_id);
+                        if (targetPost) setSelectedLiveCamera(targetPost);
+                      }}
+                      className="bg-white/20 hover:bg-white/30 text-white px-3 py-1.5 rounded-lg font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      Xem Cam Vọng
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => resolveIncident(inc.id)}
+                      className="bg-emerald-500 hover:bg-emerald-400 text-slate-950 px-3 py-1.5 rounded-lg font-extrabold cursor-pointer whitespace-nowrap"
+                    >
+                      ✓ Đã Xử Lý
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* BANNER HỌC VIÊN ĐANG ĐĂNG NHẬP */}
         {currentUser.role === 'STUDENT' && (
           <div className="bg-gradient-to-r from-blue-900 to-indigo-900 text-white p-5 rounded-2xl shadow-md border border-blue-800 flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -913,17 +1081,45 @@ export default function App() {
             </div>
 
             {mySchedules.length > 0 ? (
-              <div className="bg-white/10 backdrop-blur-md p-3.5 rounded-xl border border-white/20 text-xs space-y-1">
-                <span className="text-amber-300 font-bold block">Ca trực sắp tới của bạn:</span>
+              <div className="bg-white/10 backdrop-blur-md p-3.5 rounded-xl border border-white/20 text-xs space-y-1.5 min-w-[260px]">
+                <span className="text-amber-300 font-bold block">Ca trực sắp tới / hiện tại của bạn:</span>
                 <p className="font-bold text-sm text-white">
                   {mySchedules[0].date} • {mySchedules[0].shift_name} ({mySchedules[0].start_time} - {mySchedules[0].end_time})
                 </p>
                 <p className="text-blue-100">Vọng: <span className="font-semibold text-amber-200">{mySchedules[0].post_name}</span></p>
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {mySchedules[0].status !== 'COMPLETED' && (
+                    <button
+                      onClick={() => openScanFaceModal(mySchedules[0])}
+                      className="flex-1 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-2 px-2.5 rounded-lg text-xs cursor-pointer shadow-md flex items-center justify-center gap-1 transition"
+                    >
+                      <ScanFace className="w-4 h-4" /> {mySchedules[0].status === 'CHECKED_IN' ? 'Quét Lại' : 'Quét Mặt Vào Ca'}
+                    </button>
+                  )}
+                  {mySchedules[0].status === 'CHECKED_IN' && (
+                    <button
+                      onClick={() => {
+                        setHandoverSchedule(mySchedules[0]);
+                        setHandoverNote('Tình hình vọng gác bình thường, không có sự cố.');
+                        setShowHandoverModal(true);
+                      }}
+                      className="flex-1 bg-blue-500 hover:bg-blue-400 text-white font-bold py-2 px-2.5 rounded-lg text-xs cursor-pointer shadow-md flex items-center justify-center gap-1 transition"
+                    >
+                      <CheckCircle className="w-4 h-4" /> Bàn Giao Ca
+                    </button>
+                  )}
+                </div>
                 <button
-                  onClick={() => openScanFaceModal(mySchedules[0])}
-                  className="mt-2 w-full bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold py-2 rounded-lg text-xs cursor-pointer shadow-md flex items-center justify-center gap-1.5 transition"
+                  type="button"
+                  onClick={() => {
+                    setIncidentPostId(mySchedules[0].post_id);
+                    setIncidentScheduleId(mySchedules[0].id);
+                    setIncidentDesc('');
+                    setShowIncidentModal(true);
+                  }}
+                  className="w-full bg-red-600 hover:bg-red-500 text-white font-extrabold py-1.5 px-3 rounded-lg text-xs cursor-pointer shadow flex items-center justify-center gap-1.5 transition"
                 >
-                  <ScanFace className="w-4 h-4" /> Bấm Quét Mặt Nhận Ca Ngay
+                  <AlertTriangle className="w-4 h-4" /> 🚨 Báo Sự Cố Khẩn Cấp Tại Vọng
                 </button>
               </div>
             ) : (
@@ -1026,10 +1222,24 @@ export default function App() {
                                   {sc.post_name}
                                 </span>
 
-                                {sc.verify_status === 'VERIFIED' ? (
-                                  <span className="flex items-center gap-1 text-[11px] font-semibold text-emerald-800 bg-emerald-200/90 px-2 py-0.5 rounded-full">
-                                    <CheckCircle className="w-3 h-3 text-emerald-700" /> Đã nhận ca
+                                {sc.status === 'COMPLETED' ? (
+                                  <span className="flex items-center gap-1 text-[11px] font-semibold text-blue-800 bg-blue-100 px-2 py-0.5 rounded-full">
+                                    <CheckCircle className="w-3 h-3 text-blue-700" /> Đã bàn giao
                                   </span>
+                                ) : sc.status === 'ABSENT' || sc.attendance_status === 'ABSENT' ? (
+                                  <span className="flex items-center gap-1 text-[11px] font-semibold text-red-800 bg-red-100 px-2 py-0.5 rounded-full">
+                                    <AlertCircle className="w-3 h-3 text-red-600" /> Vắng mặt
+                                  </span>
+                                ) : sc.verify_status === 'VERIFIED' ? (
+                                  sc.attendance_status === 'LATE' ? (
+                                    <span className="flex items-center gap-1 text-[11px] font-semibold text-amber-900 bg-amber-200 px-2 py-0.5 rounded-full">
+                                      <Clock className="w-3 h-3 text-amber-700" /> Đi muộn {sc.late_minutes || 0}p
+                                    </span>
+                                  ) : (
+                                    <span className="flex items-center gap-1 text-[11px] font-semibold text-emerald-800 bg-emerald-200/90 px-2 py-0.5 rounded-full">
+                                      <CheckCircle className="w-3 h-3 text-emerald-700" /> Đúng giờ
+                                    </span>
+                                  )
                                 ) : sc.verify_status === 'ABSENT_ALERT' ? (
                                   <span className="flex items-center gap-1 text-[11px] font-semibold text-red-800 bg-red-200 px-2 py-0.5 rounded-full animate-bounce">
                                     <AlertTriangle className="w-3 h-3" /> Sai người!
@@ -1078,17 +1288,40 @@ export default function App() {
                                   </span>
                                 </div>
                               )}
+                              {sc.handover_note && (
+                                <div className="mt-2 p-2 rounded-lg bg-blue-50 border border-blue-200 text-[11px] text-blue-900">
+                                  <b>Bàn giao ca:</b> {sc.handover_note}
+                                </div>
+                              )}
                             </div>
 
                             <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs gap-1.5">
                               {isMe ? (
-                                <button
-                                  onClick={() => openScanFaceModal(sc)}
-                                  className="flex-1 flex items-center justify-center space-x-1.5 px-3 py-2 rounded-lg font-semibold cursor-pointer transition shadow-xs bg-blue-600 hover:bg-blue-700 text-white"
-                                >
-                                  <ScanFace className="w-4 h-4 text-blue-100" />
-                                  <span>{sc.snapshot_url ? 'Quét lại khuôn mặt' : 'Nhận Ca Của Bạn'}</span>
-                                </button>
+                                sc.status === 'CHECKED_IN' ? (
+                                  <button
+                                    onClick={() => {
+                                      setHandoverSchedule(sc);
+                                      setHandoverNote('Tình hình vọng gác bình thường, không có sự cố.');
+                                      setShowHandoverModal(true);
+                                    }}
+                                    className="flex-1 flex items-center justify-center space-x-1.5 px-3 py-2 rounded-lg font-semibold cursor-pointer transition shadow-xs bg-indigo-600 hover:bg-indigo-700 text-white"
+                                  >
+                                    <CheckCircle className="w-4 h-4" />
+                                    <span>Bàn Giao &amp; Kết Thúc</span>
+                                  </button>
+                                ) : sc.status === 'COMPLETED' ? (
+                                  <span className="flex-1 text-center py-2 px-2 rounded-lg bg-blue-50 text-blue-700 font-semibold">
+                                    ✓ Đã hoàn thành ca
+                                  </span>
+                                ) : (
+                                  <button
+                                    onClick={() => openScanFaceModal(sc)}
+                                    className="flex-1 flex items-center justify-center space-x-1.5 px-3 py-2 rounded-lg font-semibold cursor-pointer transition shadow-xs bg-blue-600 hover:bg-blue-700 text-white"
+                                  >
+                                    <ScanFace className="w-4 h-4 text-blue-100" />
+                                    <span>{sc.snapshot_url ? 'Quét lại khuôn mặt' : 'Nhận Ca Của Bạn'}</span>
+                                  </button>
+                                )
                               ) : isAdmin ? (
                                 <button
                                   onClick={() => {
@@ -1768,6 +2001,38 @@ export default function App() {
               </div>
             </div>
 
+            {/* BÁO CÁO TỔNG KẾT ĐÊM TRỰC 1 TRANG A4 (IN / XUẤT PDF CHO CHỈ HUY) */}
+            {isAdmin && (
+              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <div className="p-3 bg-indigo-50 text-indigo-600 rounded-xl">
+                    <FileText className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-slate-900 text-base">Biên Bản Tổng Kết Đêm Trực (Chuẩn A4 / Xuất PDF)</h3>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Tổng hợp đầy đủ 28 ca trực, danh sách đúng giờ / đi muộn / vắng mặt, sổ bàn giao ca, sự cố khẩn cấp và ảnh bằng chứng tiêu biểu để nộp Chỉ huy sáng hôm sau.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="date"
+                    value={reportDate}
+                    onChange={(e) => setReportDate(e.target.value)}
+                    className="border border-slate-300 rounded-xl px-3 py-2 text-xs font-semibold text-slate-700"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => openNightReport(reportDate)}
+                    className="bg-indigo-700 hover:bg-indigo-800 text-white font-bold px-4 py-2.5 rounded-xl text-xs flex items-center gap-2 cursor-pointer shadow-sm transition whitespace-nowrap"
+                  >
+                    <FileText className="w-4 h-4" /> Xem &amp; In Biên Bản Đêm Trực (PDF)
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* QUẢN LÝ LƯU TRỮ DỮ LIỆU VĨNH VIỄN & SAO LƯU / KHÔI PHỤC */}
             {isAdmin && (
               <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
@@ -1851,6 +2116,255 @@ export default function App() {
           </div>
         )}
       </main>
+
+      {/* MODAL: BÁO SỰ CỐ KHẨN CẤP TẠI VỌNG */}
+      {showIncidentModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <form onSubmit={submitIncidentReport} className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4 border-2 border-red-500">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-extrabold text-red-700 text-base flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-red-600" /> Báo Sự Cố Khẩn Cấp Tại Vọng
+              </h3>
+              <button type="button" onClick={() => setShowIncidentModal(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Vọng gác xảy ra sự cố</label>
+                <select
+                  value={incidentPostId}
+                  onChange={(e) => setIncidentPostId(Number(e.target.value))}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm font-semibold"
+                >
+                  {posts.map(p => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Chọn nhanh tình huống</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {[
+                    'Phát hiện người lạ quanh khu vực vọng',
+                    'Mất điện / Hỏng đèn chiếu sáng khu vực',
+                    'Cần Trực ban ra hỗ trợ khẩn cấp',
+                    'Phát hiện dấu hiệu bất thường an ninh'
+                  ].map(preset => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setIncidentDesc(preset)}
+                      className="bg-red-50 hover:bg-red-100 text-red-800 border border-red-200 px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Mô tả chi tiết sự cố *</label>
+                <textarea
+                  rows="3"
+                  required
+                  value={incidentDesc}
+                  onChange={(e) => setIncidentDesc(e.target.value)}
+                  placeholder="Nhập tình huống cụ thể để Trực ban xử lý ngay..."
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-red-500 outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setShowIncidentModal(false)} className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-600 cursor-pointer">
+                Hủy
+              </button>
+              <button type="submit" className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-lg text-xs font-extrabold cursor-pointer shadow">
+                🚨 Gửi Báo Động Ngay
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: BÀN GIAO & KẾT THÚC CA TRỰC */}
+      {showHandoverModal && handoverSchedule && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <form onSubmit={submitHandover} className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
+                <CheckCircle className="w-5 h-5 text-emerald-600" /> Bàn Giao &amp; Kết Thúc Ca Trực
+              </h3>
+              <button type="button" onClick={() => setShowHandoverModal(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+            </div>
+
+            <div className="bg-slate-50 p-3 rounded-xl text-xs text-slate-700 space-y-1 border border-slate-200">
+              <p><b>Vọng gác:</b> {handoverSchedule.post_name}</p>
+              <p><b>Ca trực:</b> {handoverSchedule.shift_name} ({handoverSchedule.start_time} - {handoverSchedule.end_time})</p>
+              <p><b>Ngày:</b> {handoverSchedule.date}</p>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Ghi chú tình hình bàn giao cho ca sau &amp; Trực ban</label>
+              <textarea
+                rows="3"
+                value={handoverNote}
+                onChange={(e) => setHandoverNote(e.target.value)}
+                className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-emerald-500 outline-none"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setShowHandoverModal(false)} className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-600 cursor-pointer">
+                Hủy
+              </button>
+              <button type="submit" className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold cursor-pointer shadow">
+                Xác Nhận Bàn Giao Ca
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: BIÊN BẢN TỔNG KẾT ĐÊM TRỰC 1 TRANG A4 (IN / XUẤT PDF) */}
+      {showNightReportModal && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-2xl max-w-4xl w-full p-6 shadow-2xl my-auto max-h-[92vh] overflow-y-auto space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3 no-print">
+              <h3 className="font-bold text-slate-900 text-base">Xem Trước Biên Bản Tổng Kết Đêm Trực (A4)</h3>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="bg-emerald-700 hover:bg-emerald-800 text-white font-bold px-4 py-2 rounded-lg text-xs cursor-pointer shadow"
+                >
+                  🖨️ In / Lưu PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowNightReportModal(false)}
+                  className="px-3 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-600 cursor-pointer"
+                >
+                  Đóng
+                </button>
+              </div>
+            </div>
+
+            {loadingReport || !nightReportData ? (
+              <div className="py-12 text-center text-slate-500 text-sm">Đang tổng hợp dữ liệu biên bản đêm trực...</div>
+            ) : (
+              <div id="night-report-printable" className="text-slate-900 space-y-4 text-xs p-2">
+                <div className="text-center border-b-2 border-slate-800 pb-3 space-y-1">
+                  <p className="font-bold uppercase text-[11px] tracking-wider">CỘNG HÒA XÃ HỘI CHỦ NGHĨA VIỆT NAM</p>
+                  <p className="font-semibold text-[11px] underline">Độc lập - Tự do - Hạnh phúc</p>
+                  <h2 className="text-lg font-extrabold uppercase pt-2">BIÊN BẢN TỔNG KẾT CÔNG TÁC TRỰC GÁC ĐÊM</h2>
+                  <p className="text-xs text-slate-700">
+                    Ngày trực: <b>{nightReportData.date}</b> • Lớp đảm nhiệm: <b>{nightReportData.duty_class}</b>
+                  </p>
+                </div>
+
+                {/* Bảng tóm tắt chỉ số */}
+                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 text-center">
+                  <div className="border border-slate-300 rounded p-2">
+                    <div className="text-[10px] text-slate-500">Tổng ca</div>
+                    <div className="text-base font-extrabold">{nightReportData.summary.total}</div>
+                  </div>
+                  <div className="border border-slate-300 rounded p-2">
+                    <div className="text-[10px] text-slate-500">Đã vào ca</div>
+                    <div className="text-base font-extrabold text-emerald-700">{nightReportData.summary.checkedInOrCompleted}</div>
+                  </div>
+                  <div className="border border-slate-300 rounded p-2">
+                    <div className="text-[10px] text-slate-500">Đúng giờ</div>
+                    <div className="text-base font-extrabold text-emerald-600">{nightReportData.summary.onTimeCount}</div>
+                  </div>
+                  <div className="border border-slate-300 rounded p-2">
+                    <div className="text-[10px] text-slate-500">Đi muộn</div>
+                    <div className="text-base font-extrabold text-amber-600">{nightReportData.summary.lateCount}</div>
+                  </div>
+                  <div className="border border-slate-300 rounded p-2">
+                    <div className="text-[10px] text-slate-500">Vắng mặt</div>
+                    <div className="text-base font-extrabold text-red-600">{nightReportData.summary.absentCount}</div>
+                  </div>
+                  <div className="border border-slate-300 rounded p-2">
+                    <div className="text-[10px] text-slate-500">Sự cố / Sai mặt</div>
+                    <div className="text-base font-extrabold text-red-700">{nightReportData.summary.incidentCount + nightReportData.summary.alertCount}</div>
+                  </div>
+                </div>
+
+                {/* Danh sách sự cố trong đêm */}
+                {nightReportData.incidents.length > 0 && (
+                  <div className="space-y-1">
+                    <h4 className="font-bold uppercase text-red-700">I. Danh sách sự cố khẩn cấp trong đêm:</h4>
+                    <ul className="list-disc pl-5 space-y-1">
+                      {nightReportData.incidents.map(inc => (
+                        <li key={inc.id}>
+                          <b>{inc.post_name}</b> ({inc.reporter_name}): {inc.description} — <i>{inc.status === 'RESOLVED' ? `Đã xử lý (${inc.resolved_by})` : 'Chưa xử lý'}</i>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Bảng chi tiết 28 ca */}
+                <div>
+                  <h4 className="font-bold uppercase mb-1.5">II. Chi tiết phân công &amp; tình hình các ca trực:</h4>
+                  <table className="w-full border-collapse border border-slate-400 text-[11px]">
+                    <thead>
+                      <tr className="bg-slate-100">
+                        <th className="border border-slate-400 px-2 py-1 text-left">Ca</th>
+                        <th className="border border-slate-400 px-2 py-1 text-left">Vọng gác</th>
+                        <th className="border border-slate-400 px-2 py-1 text-left">Học viên</th>
+                        <th className="border border-slate-400 px-2 py-1 text-center">Giờ vào</th>
+                        <th className="border border-slate-400 px-2 py-1 text-center">Kỷ luật giờ</th>
+                        <th className="border border-slate-400 px-2 py-1 text-left">Bàn giao / Ghi chú</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {nightReportData.schedules.map(sc => (
+                        <tr key={sc.id}>
+                          <td className="border border-slate-400 px-2 py-1">{sc.shift_name}</td>
+                          <td className="border border-slate-400 px-2 py-1 font-semibold">{sc.post_name}</td>
+                          <td className="border border-slate-400 px-2 py-1">{sc.full_name} ({sc.student_code})</td>
+                          <td className="border border-slate-400 px-2 py-1 text-center font-mono">
+                            {sc.checkin_time ? new Date(sc.checkin_time).toLocaleTimeString('vi-VN') : '—'}
+                          </td>
+                          <td className="border border-slate-400 px-2 py-1 text-center font-semibold">
+                            {sc.attendance_status === 'LATE'
+                              ? `Đi muộn ${sc.late_minutes || 0}p`
+                              : sc.attendance_status === 'ON_TIME'
+                              ? 'Đúng giờ'
+                              : sc.status === 'ABSENT'
+                              ? 'Vắng mặt'
+                              : 'Chưa vào'}
+                          </td>
+                          <td className="border border-slate-400 px-2 py-1">
+                            {sc.handover_note || sc.verify_note || '—'}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Chữ ký xác nhận */}
+                <div className="grid grid-cols-2 gap-8 pt-6 text-center">
+                  <div>
+                    <p className="font-bold uppercase">TRỰC BAN ĐƠN VỊ</p>
+                    <p className="italic text-[10px] text-slate-500">(Ký và ghi rõ họ tên)</p>
+                    <div className="h-14" />
+                  </div>
+                  <div>
+                    <p className="font-bold uppercase">XÁC NHẬN CỦA CHỈ HUY</p>
+                    <p className="italic text-[10px] text-slate-500">(Ký và ghi rõ họ tên)</p>
+                    <div className="h-14" />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* MODAL: QUÉT MẶT TẠI VỌNG TỰ ĐỘNG */}
       {showScanModal && activeScheduleForScan && (

@@ -135,7 +135,7 @@ async function transaction(fn) {
 
 async function syncSequences(tx = rootClient) {
   if (!isPostgres) return;
-  const tables = ['students', 'shifts', 'posts', 'schedules', 'swap_requests', 'camera_logs', 'users'];
+  const tables = ['students', 'shifts', 'posts', 'schedules', 'swap_requests', 'camera_logs', 'users', 'incidents'];
   for (const t of tables) {
     await tx.exec(
       `SELECT setval(pg_get_serial_sequence('${t}', 'id'), COALESCE((SELECT MAX(id) FROM ${t}), 1), true);`
@@ -223,6 +223,24 @@ async function initDb() {
       verify_note TEXT,
       ai_confidence ${realCol},
       ai_detected_name TEXT,
+      attendance_status TEXT DEFAULT 'PENDING',
+      late_minutes INTEGER DEFAULT 0,
+      checkout_time TEXT,
+      handover_note TEXT,
+      created_at ${tsCol}
+    );
+
+    CREATE TABLE IF NOT EXISTS incidents (
+      id ${idCol},
+      post_id INTEGER NOT NULL REFERENCES posts(id),
+      schedule_id INTEGER REFERENCES schedules(id),
+      student_id INTEGER REFERENCES students(id),
+      reporter_name TEXT NOT NULL,
+      severity TEXT DEFAULT 'HIGH',
+      description TEXT NOT NULL,
+      status TEXT DEFAULT 'OPEN',
+      resolved_by TEXT,
+      resolved_at TEXT,
       created_at ${tsCol}
     );
 
@@ -258,23 +276,32 @@ async function initDb() {
     );
   `);
 
-  // Bổ sung cột mới nếu file SQLite cũ chưa có
-  if (!isPostgres) {
-    const safeAlters = [
-      "ALTER TABLE students ADD COLUMN avatar_url TEXT;",
-      "ALTER TABLE posts ADD COLUMN camera_url TEXT;",
-      "ALTER TABLE posts ADD COLUMN camera_status TEXT DEFAULT 'ONLINE';",
-      "ALTER TABLE schedules ADD COLUMN snapshot_url TEXT;",
-      "ALTER TABLE schedules ADD COLUMN verify_status TEXT DEFAULT 'PENDING';",
-      "ALTER TABLE schedules ADD COLUMN verify_note TEXT;",
-      "ALTER TABLE schedules ADD COLUMN ai_confidence REAL;",
-      "ALTER TABLE schedules ADD COLUMN ai_detected_name TEXT;"
-    ];
-    for (const sql of safeAlters) {
-      try {
-        await rootClient.exec(sql);
-      } catch (e) {}
-    }
+  // Bổ sung cột mới cho cả SQLite lẫn PostgreSQL nếu DB đã tồn tại từ trước
+  const safeAlters = isPostgres
+    ? [
+        "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS attendance_status TEXT DEFAULT 'PENDING';",
+        "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS late_minutes INTEGER DEFAULT 0;",
+        "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS checkout_time TEXT;",
+        "ALTER TABLE schedules ADD COLUMN IF NOT EXISTS handover_note TEXT;"
+      ]
+    : [
+        "ALTER TABLE students ADD COLUMN avatar_url TEXT;",
+        "ALTER TABLE posts ADD COLUMN camera_url TEXT;",
+        "ALTER TABLE posts ADD COLUMN camera_status TEXT DEFAULT 'ONLINE';",
+        "ALTER TABLE schedules ADD COLUMN snapshot_url TEXT;",
+        "ALTER TABLE schedules ADD COLUMN verify_status TEXT DEFAULT 'PENDING';",
+        "ALTER TABLE schedules ADD COLUMN verify_note TEXT;",
+        "ALTER TABLE schedules ADD COLUMN ai_confidence REAL;",
+        "ALTER TABLE schedules ADD COLUMN ai_detected_name TEXT;",
+        "ALTER TABLE schedules ADD COLUMN attendance_status TEXT DEFAULT 'PENDING';",
+        "ALTER TABLE schedules ADD COLUMN late_minutes INTEGER DEFAULT 0;",
+        "ALTER TABLE schedules ADD COLUMN checkout_time TEXT;",
+        "ALTER TABLE schedules ADD COLUMN handover_note TEXT;"
+      ];
+  for (const sql of safeAlters) {
+    try {
+      await rootClient.exec(sql);
+    } catch (e) {}
   }
 
   // Seed 4 ca đêm chuẩn (21:30 - 05:30)

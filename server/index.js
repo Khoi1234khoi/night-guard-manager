@@ -25,6 +25,53 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// ==================== TIỆN ÍCH KIỂM SOÁT GIỜ CA ĐÊM (MÚI GIỜ VN UTC+7) ====================
+function parseShiftWindowVN(dateStr, startTime, endTime) {
+  // dateStr: 'YYYY-MM-DD', startTime/endTime: 'HH:mm'
+  const [sh, sm] = String(startTime || '21:30').split(':').map(Number);
+  const [eh, em] = String(endTime || '23:30').split(':').map(Number);
+
+  // Ca bắt đầu trước 12:00 trưa (vd: 01:30, 03:30) thuộc rạng sáng hôm sau (dateStr + 1 ngày)
+  const startBase = new Date(`${dateStr}T00:00:00+07:00`);
+  if (sh < 12) startBase.setUTCDate(startBase.getUTCDate() + 1);
+  const startMs = startBase.getTime() + (sh * 60 + sm) * 60 * 1000;
+
+  const endBase = new Date(`${dateStr}T00:00:00+07:00`);
+  if (eh < 12 || (eh < sh)) endBase.setUTCDate(endBase.getUTCDate() + 1);
+  const endMs = endBase.getTime() + (eh * 60 + em) * 60 * 1000;
+
+  return { startMs, endMs };
+}
+
+function evaluateShiftTiming(dateStr, startTime, endTime, nowMs = Date.now()) {
+  const { startMs, endMs } = parseShiftWindowVN(dateStr, startTime, endTime);
+  const openMs = startMs - 15 * 60 * 1000; // Mở quét mặt trước 15 phút
+  const lateGraceMs = startMs + 10 * 60 * 1000; // Sau 10 phút tính là Đi muộn
+
+  if (nowMs < openMs) {
+    const minsLeft = Math.ceil((openMs - nowMs) / 60000);
+    return { phase: 'TOO_EARLY', minsLeft, lateMinutes: 0, attendanceStatus: 'PENDING' };
+  }
+  if (nowMs > endMs) {
+    return { phase: 'EXPIRED', minsLeft: 0, lateMinutes: 0, attendanceStatus: 'ABSENT' };
+  }
+  if (nowMs > lateGraceMs) {
+    const lateMinutes = Math.max(1, Math.floor((nowMs - startMs) / 60000));
+    return { phase: 'LATE', minsLeft: 0, lateMinutes, attendanceStatus: 'LATE' };
+  }
+  return { phase: 'ON_TIME', minsLeft: 0, lateMinutes: 0, attendanceStatus: 'ON_TIME' };
+}
+
+function enrichScheduleStatus(sc, nowMs = Date.now()) {
+  if (sc.status === 'SCHEDULED') {
+    const timing = evaluateShiftTiming(sc.date, sc.start_time, sc.end_time, nowMs);
+    if (timing.phase === 'EXPIRED') {
+      return { ...sc, status: 'ABSENT', attendance_status: 'ABSENT' };
+    }
+  }
+  return sc;
+}
+
 // ==================== 0. HỆ THỐNG XÁC THỰC & ĐĂNG NHẬP THÔNG MINH ====================
 app.post('/api/auth/login', async (req, res) => {
   try {
@@ -362,7 +409,8 @@ app.get('/api/schedules', async (req, res) => {
 
     query += ' ORDER BY sc.date DESC, sh.order_index ASC, p.id ASC';
     const schedules = await db.all(query, ...params);
-    res.json(schedules);
+    const nowMs = Date.now();
+    res.json(schedules.map(sc => enrichScheduleStatus(sc, nowMs)));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -485,7 +533,8 @@ app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
 
     const schedule = await db.get(
       `
-      SELECT sc.*, s.full_name, s.student_code, s.unit, s.avatar_url, p.name as post_name, sh.name as shift_name
+      SELECT sc.*, s.full_name, s.student_code, s.unit, s.avatar_url, p.name as post_name,
+             sh.name as shift_name, sh.start_time, sh.end_time
       FROM schedules sc
       JOIN students s ON sc.student_id = s.id
       JOIN posts p ON sc.post_id = p.id
@@ -498,13 +547,39 @@ app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
     if (!schedule) return res.status(404).json({ error: 'Không tìm thấy ca gác' });
 
     const now = new Date().toISOString();
+    const timing = evaluateShiftTiming(schedule.date, schedule.start_time, schedule.end_time, Date.now());
+    const allowEarlyTest = Boolean(req.body.allow_early_test);
+
+    if (!force_fail && !allowEarlyTest && timing.phase === 'TOO_EARLY') {
+      return res.status(400).json({
+        success: false,
+        matched: false,
+        too_early: true,
+        similarity: `${typeof ai_similarity === 'number' ? ai_similarity.toFixed(1) : 0}%`,
+        message: `Chưa đến giờ vào ca! Hệ thống chỉ mở quét mặt từ 15 phút trước giờ bắt đầu (${schedule.start_time}). Còn khoảng ${timing.minsLeft} phút nữa.`
+      });
+    }
+
+    if (!force_fail && !allowEarlyTest && timing.phase === 'EXPIRED') {
+      return res.status(400).json({
+        success: false,
+        matched: false,
+        expired: true,
+        similarity: '0%',
+        message: `Ca gác (${schedule.start_time} - ${schedule.end_time}) đã kết thúc và bị đánh dấu Vắng mặt!`
+      });
+    }
+
     const isMatched = !force_fail && ai_matched === true;
     const numericSimilarity = typeof ai_similarity === 'number' && !Number.isNaN(ai_similarity)
       ? Number(ai_similarity.toFixed(1))
       : 0;
 
     if (isMatched) {
-      const verifyNote = ai_reason || `AI FaceNet khớp ảnh hồ sơ (${numericSimilarity}%)`;
+      const attStatus = timing.phase === 'LATE' ? 'LATE' : 'ON_TIME';
+      const lateMins = timing.phase === 'LATE' ? timing.lateMinutes : 0;
+      const lateTag = attStatus === 'LATE' ? ` • Đi muộn ${lateMins} phút` : ' • Đúng giờ';
+      const verifyNote = (ai_reason || `AI FaceNet khớp ảnh hồ sơ (${numericSimilarity}%)`) + lateTag;
 
       await db.run(
         `
@@ -515,10 +590,12 @@ app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
             status = 'CHECKED_IN',
             checkin_time = ?,
             ai_confidence = ?,
-            ai_detected_name = ?
+            ai_detected_name = ?,
+            attendance_status = ?,
+            late_minutes = ?
         WHERE id = ?
         `,
-        live_photo, verifyNote, now, numericSimilarity, schedule.full_name, req.params.id
+        live_photo, verifyNote, now, numericSimilarity, schedule.full_name, attStatus, lateMins, req.params.id
       );
 
       await db.run(
@@ -542,7 +619,9 @@ app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
         matched: true,
         similarity: `${numericSimilarity}%`,
         distance: ai_distance ?? null,
-        message: `AI xác nhận thành công! Khuôn mặt khớp với ảnh hồ sơ của học viên ${schedule.full_name}`,
+        attendance_status: attStatus,
+        late_minutes: lateMins,
+        message: `AI xác nhận thành công (${attStatus === 'LATE' ? `Đi muộn ${lateMins} phút` : 'Đúng giờ'})! Khuôn mặt khớp với hồ sơ của ${schedule.full_name}`,
         student_name: schedule.full_name,
         registered_photo: schedule.avatar_url,
         live_photo: live_photo,
@@ -755,6 +834,184 @@ app.delete('/api/camera/evidence/:id', async (req, res) => {
   }
 });
 
+// ==================== 5B. BÀN GIAO CA & BÁO SỰ CỐ KHẨN CẤP ====================
+app.post('/api/schedules/:id/handover', async (req, res) => {
+  try {
+    const { handover_note } = req.body;
+    const schedule = await db.get('SELECT * FROM schedules WHERE id = ?', req.params.id);
+    if (!schedule) return res.status(404).json({ error: 'Không tìm thấy ca gác' });
+
+    const now = new Date().toISOString();
+    const note = (handover_note && handover_note.trim())
+      ? handover_note.trim()
+      : 'Tình hình vọng gác bình thường, không có sự cố.';
+
+    await db.run(
+      "UPDATE schedules SET status = 'COMPLETED', checkout_time = ?, handover_note = ? WHERE id = ?",
+      now, note, req.params.id
+    );
+
+    res.json({ success: true, checkout_time: now, handover_note: note, message: 'Đã kết thúc & bàn giao ca gác thành công!' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/incidents', async (req, res) => {
+  try {
+    const { status, date } = req.query;
+    let sql = `
+      SELECT inc.*, p.name as post_name
+      FROM incidents inc
+      JOIN posts p ON inc.post_id = p.id
+    `;
+    const conditions = [];
+    const params = [];
+    if (status && status !== 'ALL') {
+      conditions.push('inc.status = ?');
+      params.push(status);
+    }
+    if (date) {
+      conditions.push('CAST(inc.created_at AS TEXT) LIKE ?');
+      params.push(`${date}%`);
+    }
+    if (conditions.length > 0) {
+      sql += ' WHERE ' + conditions.join(' AND ');
+    }
+    sql += ' ORDER BY inc.id DESC LIMIT 50';
+
+    const rows = await db.all(sql, ...params);
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/incidents', async (req, res) => {
+  try {
+    const { post_id, schedule_id, student_id, reporter_name, severity = 'HIGH', description } = req.body;
+    if (!post_id || !description || !description.trim()) {
+      return res.status(400).json({ error: 'Vui lòng chọn vọng gác và nhập nội dung sự cố!' });
+    }
+    const newId = await db.insert(
+      `
+      INSERT INTO incidents (post_id, schedule_id, student_id, reporter_name, severity, description, status)
+      VALUES (?, ?, ?, ?, ?, ?, 'OPEN')
+      `,
+      parseInt(post_id), schedule_id || null, student_id || null, reporter_name || 'Học viên trực gác', severity, description.trim()
+    );
+
+    // Đánh dấu cảnh báo trên live stream vọng đó nếu có
+    if (livePostFrames[parseInt(post_id)]) {
+      livePostFrames[parseInt(post_id)].is_alert = true;
+    }
+
+    res.json({ success: true, id: newId, message: 'Đã gửi báo động sự cố khẩn cấp tới Trực ban!' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/incidents/:id/resolve', async (req, res) => {
+  try {
+    const { resolved_by } = req.body;
+    const now = new Date().toISOString();
+    await db.run(
+      "UPDATE incidents SET status = 'RESOLVED', resolved_by = ?, resolved_at = ? WHERE id = ?",
+      resolved_by || 'Trực Ban Đơn Vị', now, req.params.id
+    );
+    res.json({ success: true, message: 'Đã xác nhận xử lý sự cố!' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ==================== 5C. BÁO CÁO TỔNG KẾT ĐÊM TRỰC 1 TRANG A4 ====================
+app.get('/api/reports/night-summary', async (req, res) => {
+  try {
+    const date = req.query.date || new Date().toISOString().split('T')[0];
+    const rawSchedules = await db.all(
+      `
+      SELECT sc.*,
+             s.student_code, s.full_name, s.unit, s.phone, s.room,
+             sh.name as shift_name, sh.start_time, sh.end_time, sh.order_index,
+             p.name as post_name
+      FROM schedules sc
+      JOIN students s ON sc.student_id = s.id
+      JOIN shifts sh ON sc.shift_id = sh.id
+      JOIN posts p ON sc.post_id = p.id
+      WHERE sc.date = ?
+      ORDER BY sh.order_index ASC, p.id ASC
+      `,
+      date
+    );
+
+    const nowMs = Date.now();
+    const schedules = rawSchedules.map(sc => enrichScheduleStatus(sc, nowMs));
+    const dutyClasses = Array.from(new Set(schedules.map(s => s.unit)));
+
+    const total = schedules.length;
+    const checkedInOrCompleted = schedules.filter(s => s.status === 'CHECKED_IN' || s.status === 'COMPLETED').length;
+    const completedCount = schedules.filter(s => s.status === 'COMPLETED').length;
+    const onTimeCount = schedules.filter(s => s.attendance_status === 'ON_TIME').length;
+    const lateList = schedules.filter(s => s.attendance_status === 'LATE');
+    const absentList = schedules.filter(s => s.status === 'ABSENT' || s.attendance_status === 'ABSENT');
+    const alertList = schedules.filter(s => s.verify_status === 'ABSENT_ALERT');
+
+    // Lấy sự cố trong ngày (hoặc rạng sáng ngày hôm sau)
+    const nextDay = new Date(`${date}T00:00:00Z`);
+    nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+    const nextDateStr = nextDay.toISOString().split('T')[0];
+
+    const incidents = await db.all(
+      `
+      SELECT inc.*, p.name as post_name
+      FROM incidents inc
+      JOIN posts p ON inc.post_id = p.id
+      WHERE CAST(inc.created_at AS TEXT) LIKE ? OR CAST(inc.created_at AS TEXT) LIKE ?
+      ORDER BY inc.id DESC
+      `,
+      `${date}%`, `${nextDateStr}%`
+    );
+
+    const evidences = await db.all(
+      `
+      SELECT cl.id, cl.post_id, cl.snapshot_data, cl.detected_person, cl.captured_at, cl.notes, p.name as post_name
+      FROM camera_logs cl
+      JOIN posts p ON cl.post_id = p.id
+      WHERE CAST(cl.captured_at AS TEXT) LIKE ? OR CAST(cl.captured_at AS TEXT) LIKE ?
+      ORDER BY cl.id DESC
+      LIMIT 6
+      `,
+      `${date}%`, `${nextDateStr}%`
+    );
+
+    res.json({
+      date,
+      generated_at: new Date().toISOString(),
+      duty_class: dutyClasses.length > 0 ? dutyClasses.join(', ') : 'Chưa phân công lớp',
+      summary: {
+        total,
+        checkedInOrCompleted,
+        completedCount,
+        onTimeCount,
+        lateCount: lateList.length,
+        absentCount: absentList.length,
+        alertCount: alertList.length,
+        incidentCount: incidents.length
+      },
+      schedules,
+      lateList,
+      absentList,
+      alertList,
+      incidents,
+      evidences
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/swap-requests', async (req, res) => {
   try {
     const requests = await db.all(`
@@ -894,7 +1151,8 @@ app.get('/api/backup/export', async (req, res) => {
         users: await db.all('SELECT * FROM users ORDER BY id'),
         schedules: await db.all('SELECT * FROM schedules ORDER BY id'),
         swap_requests: await db.all('SELECT * FROM swap_requests ORDER BY id'),
-        camera_logs: await db.all('SELECT * FROM camera_logs ORDER BY id')
+        camera_logs: await db.all('SELECT * FROM camera_logs ORDER BY id'),
+        incidents: await db.all('SELECT * FROM incidents ORDER BY id')
       }
     };
     const dateTag = new Date().toISOString().split('T')[0];
@@ -914,6 +1172,7 @@ app.post('/api/backup/import', async (req, res) => {
     }
 
     await db.transaction(async (tx) => {
+      await tx.run('DELETE FROM incidents');
       await tx.run('DELETE FROM camera_logs');
       await tx.run('DELETE FROM swap_requests');
       await tx.run('DELETE FROM schedules');
@@ -959,8 +1218,8 @@ app.post('/api/backup/import', async (req, res) => {
       for (const sc of (payload.schedules || [])) {
         if (!shiftIds.has(sc.shift_id) || !postIds.has(sc.post_id) || !studentIds.has(sc.student_id)) continue;
         await tx.run(
-          'INSERT INTO schedules (id, date, shift_id, post_id, student_id, status, checkin_time, notes, snapshot_url, verify_status, verify_note, ai_confidence, ai_detected_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          sc.id, sc.date, sc.shift_id, sc.post_id, sc.student_id, sc.status || 'SCHEDULED', sc.checkin_time || null, sc.notes || null, sc.snapshot_url || null, sc.verify_status || 'PENDING', sc.verify_note || null, sc.ai_confidence || null, sc.ai_detected_name || null
+          'INSERT INTO schedules (id, date, shift_id, post_id, student_id, status, checkin_time, notes, snapshot_url, verify_status, verify_note, ai_confidence, ai_detected_name, attendance_status, late_minutes, checkout_time, handover_note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          sc.id, sc.date, sc.shift_id, sc.post_id, sc.student_id, sc.status || 'SCHEDULED', sc.checkin_time || null, sc.notes || null, sc.snapshot_url || null, sc.verify_status || 'PENDING', sc.verify_note || null, sc.ai_confidence || null, sc.ai_detected_name || null, sc.attendance_status || 'PENDING', sc.late_minutes || 0, sc.checkout_time || null, sc.handover_note || null
         );
         validScheduleIds.add(sc.id);
       }
@@ -979,6 +1238,16 @@ app.post('/api/backup/import', async (req, res) => {
         await tx.run(
           'INSERT INTO camera_logs (id, post_id, schedule_id, snapshot_data, detected_person, captured_at, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
           cl.id, cl.post_id, schId, cl.snapshot_data || null, cl.detected_person ?? 1, cl.captured_at || null, cl.notes || null
+        );
+      }
+
+      for (const inc of (payload.incidents || [])) {
+        if (!postIds.has(inc.post_id)) continue;
+        const schId = (inc.schedule_id && validScheduleIds.has(inc.schedule_id)) ? inc.schedule_id : null;
+        const stId = (inc.student_id && studentIds.has(inc.student_id)) ? inc.student_id : null;
+        await tx.run(
+          'INSERT INTO incidents (id, post_id, schedule_id, student_id, reporter_name, severity, description, status, resolved_by, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          inc.id, inc.post_id, schId, stId, inc.reporter_name || 'Học viên', inc.severity || 'HIGH', inc.description || '', inc.status || 'OPEN', inc.resolved_by || null, inc.resolved_at || null
         );
       }
 
