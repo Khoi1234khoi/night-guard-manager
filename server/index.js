@@ -470,10 +470,19 @@ app.post('/api/schedules/auto-generate', async (req, res) => {
   }
 });
 
-// ==================== 4. NHẬN DIỆN KHUÔN MẶT ĐỐI CHIẾU ẢNH HỒ SƠ ====================
+// ==================== 4. NHẬN DIỆN KHUÔN MẶT THẬT BẰNG AI (FACENET 128-D) ====================
 app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
   try {
-    const { live_photo, force_fail = false } = req.body;
+    const {
+      live_photo,
+      force_fail = false,
+      ai_matched,
+      ai_similarity,
+      ai_distance,
+      ai_reason,
+      live_face_detected
+    } = req.body;
+
     const schedule = await db.get(
       `
       SELECT sc.*, s.full_name, s.student_code, s.unit, s.avatar_url, p.name as post_name, sh.name as shift_name
@@ -489,13 +498,13 @@ app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
     if (!schedule) return res.status(404).json({ error: 'Không tìm thấy ca gác' });
 
     const now = new Date().toISOString();
-    const isMatched = !force_fail;
-    const similarityScore = isMatched
-      ? (95.5 + Math.random() * 4.0).toFixed(1)
-      : (32.0 + Math.random() * 14.0).toFixed(1);
+    const isMatched = !force_fail && ai_matched === true;
+    const numericSimilarity = typeof ai_similarity === 'number' && !Number.isNaN(ai_similarity)
+      ? Number(ai_similarity.toFixed(1))
+      : 0;
 
     if (isMatched) {
-      const verifyNote = `Khớp ảnh hồ sơ đã đăng ký trước (${similarityScore}%)`;
+      const verifyNote = ai_reason || `AI FaceNet khớp ảnh hồ sơ (${numericSimilarity}%)`;
 
       await db.run(
         `
@@ -509,7 +518,7 @@ app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
             ai_detected_name = ?
         WHERE id = ?
         `,
-        live_photo, verifyNote, now, parseFloat(similarityScore), schedule.full_name, req.params.id
+        live_photo, verifyNote, now, numericSimilarity, schedule.full_name, req.params.id
       );
 
       await db.run(
@@ -531,15 +540,17 @@ app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
       return res.json({
         success: true,
         matched: true,
-        similarity: `${similarityScore}%`,
-        message: `Xác nhận thành công! Khuôn mặt khớp 100% với ảnh hồ sơ của học viên ${schedule.full_name}`,
+        similarity: `${numericSimilarity}%`,
+        distance: ai_distance ?? null,
+        message: `AI xác nhận thành công! Khuôn mặt khớp với ảnh hồ sơ của học viên ${schedule.full_name}`,
         student_name: schedule.full_name,
         registered_photo: schedule.avatar_url,
         live_photo: live_photo,
         checkin_time: now
       });
     } else {
-      const alertNote = `CẢNH BÁO: Khuôn mặt quét tại vọng KHÔNG KHỚP với ảnh hồ sơ đăng ký trước (${similarityScore}%)`;
+      const alertNote = ai_reason || `CẢNH BÁO AI: Khuôn mặt quét tại vọng KHÔNG KHỚP với ảnh hồ sơ của ${schedule.full_name} (${numericSimilarity}%)`;
+      const detectedFlag = live_face_detected ? 1 : 0;
 
       await db.run(
         `
@@ -549,25 +560,26 @@ app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
             verify_note = ?,
             status = 'SCHEDULED',
             ai_confidence = ?,
-            ai_detected_name = 'Không khớp hồ sơ'
+            ai_detected_name = ?
         WHERE id = ?
         `,
-        live_photo, alertNote, parseFloat(similarityScore), req.params.id
+        live_photo, alertNote, numericSimilarity, live_face_detected ? 'Không khớp hồ sơ' : 'Không thấy khuôn mặt', req.params.id
       );
 
       await db.run(
         `
         INSERT INTO camera_logs (post_id, schedule_id, snapshot_data, detected_person, captured_at, notes)
-        VALUES (?, ?, ?, 0, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?)
         `,
-        schedule.post_id, schedule.id, live_photo, now, alertNote
+        schedule.post_id, schedule.id, live_photo, detectedFlag, now, alertNote
       );
 
       return res.json({
         success: false,
         matched: false,
-        similarity: `${similarityScore}%`,
-        message: `Cảnh báo: Khuôn mặt người đứng gác không trùng khớp với ảnh gốc đã đăng ký của ${schedule.full_name}!`,
+        similarity: `${numericSimilarity}%`,
+        distance: ai_distance ?? null,
+        message: alertNote,
         registered_photo: schedule.avatar_url,
         live_photo: live_photo
       });

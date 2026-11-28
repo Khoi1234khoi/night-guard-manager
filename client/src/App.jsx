@@ -1,11 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { 
-  Users, Calendar, CheckSquare, ArrowLeftRight, FileSpreadsheet, 
-  Plus, Trash2, Edit3, CheckCircle, Clock, MapPin, 
+import {
+  Users, Calendar, CheckSquare, ArrowLeftRight, FileSpreadsheet,
+  Plus, Trash2, Edit3, CheckCircle, Clock, MapPin,
   AlertCircle, ShieldCheck, RefreshCw, Camera, Video, AlertTriangle, ShieldAlert,
   Upload, Sparkles, UserCheck, Eye, Radio, Maximize2, UserPlus, ScanFace, Image,
   GraduationCap, Layers, Filter, FileText, LogIn, LogOut, Key, User, Globe, SwitchCamera, Database, Download
 } from 'lucide-react';
+import { loadFaceModels, extractFaceDescriptor, compareFacesWithAI } from './faceAI';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '/api';
 
@@ -74,6 +75,7 @@ export default function App() {
   const [activeScheduleForScan, setActiveScheduleForScan] = useState(null);
   const [scannedFacePhoto, setScannedFacePhoto] = useState(null);
   const [isMatchingFace, setIsMatchingFace] = useState(false);
+  const [aiStatusText, setAiStatusText] = useState('');
   const [matchResult, setMatchResult] = useState(null);
   const scanVideoRef = useRef(null);
   const scanCanvasRef = useRef(null);
@@ -407,23 +409,33 @@ export default function App() {
   const saveStudentRegisteredFace = async () => {
     if (!previewRegisteredFace) return alert('Vui lòng chọn ảnh trước!');
     try {
+      setLoading(true);
+      // Dùng AI kiểm tra ảnh hồ sơ có khuôn mặt rõ nét không trước khi lưu
+      const aiCheck = await extractFaceDescriptor(previewRegisteredFace);
+      if (!aiCheck.detected) {
+        alert('AI không phát hiện được khuôn mặt rõ nét trong ảnh này! Vui lòng chọn hoặc chụp lại ảnh chân dung rõ mặt.');
+        return;
+      }
+
       const res = await fetch(`${API_BASE}/students/${selectedStudentForFace.id}/register-face`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ avatar_url: previewRegisteredFace })
       });
       if (res.ok) {
-        alert(`Đã lưu ảnh mẫu của học viên ${selectedStudentForFace.full_name}!`);
+        alert(`AI đã xác nhận khuôn mặt hợp lệ và lưu ảnh mẫu của học viên ${selectedStudentForFace.full_name}!`);
         setShowRegisterFaceModal(false);
         fetchStudents();
         fetchSchedules();
       }
     } catch (e) {
-      alert('Lỗi lưu ảnh');
+      alert('Lỗi khi AI phân tích hoặc lưu ảnh: ' + (e.message || 'Vui lòng thử lại'));
+    } finally {
+      setLoading(false);
     }
   };
 
-    // Quet mat tai vong - Tu dong dem nguoc 3s va nhan dien vao ca
+    // Quét mặt tại vọng bằng AI nhận diện khuôn mặt thật - Tự động đếm ngược 3s
   const openScanFaceModal = async (schedule) => {
     if (currentUser?.role === 'STUDENT' && schedule.student_id !== currentUser.student_id) {
       alert('Bạn chỉ được phép quét mặt và mở camera tại vọng gác của chính mình!');
@@ -432,24 +444,36 @@ export default function App() {
     setActiveScheduleForScan(schedule);
     setScannedFacePhoto(null);
     setMatchResult(null);
+    setAiStatusText('Đang khởi động mô hình AI nhận diện khuôn mặt...');
     setShowScanModal(true);
     setAutoScanCountdown(3);
     setIsAutoScanning(true);
 
+    // Tải trước mô hình AI song song với mở camera
+    loadFaceModels()
+      .then(() => setAiStatusText('AI FaceNet 128-D đã sẵn sàng'))
+      .catch(() => setAiStatusText('Lỗi tải mô hình AI'));
+
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ 
-        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' } 
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
       });
       setScanStream(stream);
       if (scanVideoRef.current) {
         scanVideoRef.current.srcObject = stream;
       }
     } catch (err) {
-      console.log('Webcam not accessible, fallback to auto scan sim');
+      setIsAutoScanning(false);
+      setAutoScanCountdown(null);
+      setMatchResult({
+        matched: false,
+        similarity: '0%',
+        message: 'Không thể mở Camera thiết bị để quét mặt! Vui lòng cấp quyền Camera trên trình duyệt.'
+      });
     }
   };
 
-  // Tu dong dem nguoc quet va doi chieu khuon mat
+  // Tự động đếm ngược quét và đối chiếu khuôn mặt thật bằng AI
   useEffect(() => {
     let timer;
     if (showScanModal && isAutoScanning && autoScanCountdown !== null) {
@@ -467,37 +491,23 @@ export default function App() {
   const handleAutoCaptureAndVerify = async () => {
     setIsAutoScanning(false);
     setAutoScanCountdown(null);
-    let capturedPhoto = null;
 
-    if (scanVideoRef.current && scanCanvasRef.current) {
-      const video = scanVideoRef.current;
-      const canvas = scanCanvasRef.current;
-      canvas.width = video.videoWidth || 640;
-      canvas.height = video.videoHeight || 480;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-      capturedPhoto = canvas.toDataURL('image/jpeg');
-    } else {
-      const canvas = document.createElement('canvas');
-      canvas.width = 640;
-      canvas.height = 480;
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#0f172a';
-      ctx.fillRect(0, 0, 640, 480);
-      ctx.strokeStyle = '#10b981';
-      ctx.lineWidth = 4;
-      ctx.strokeRect(180, 80, 280, 300);
-      ctx.beginPath();
-      ctx.arc(320, 200, 55, 0, Math.PI * 2);
-      ctx.fillStyle = '#38bdf8';
-      ctx.fill();
-      ctx.fillRect(250, 270, 140, 100);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = 'bold 16px sans-serif';
-      ctx.fillText(`AI QUET VONG: ${activeScheduleForScan?.post_name}`, 20, 430);
-      ctx.fillText(`HOC VIEN: ${activeScheduleForScan?.full_name}`, 20, 455);
-      capturedPhoto = canvas.toDataURL('image/jpeg');
+    if (!scanVideoRef.current || !scanCanvasRef.current || !scanStream) {
+      setMatchResult({
+        matched: false,
+        similarity: '0%',
+        message: 'Camera chưa sẵn sàng! Vui lòng cấp quyền Camera để AI quét khuôn mặt thật.'
+      });
+      return;
     }
+
+    const video = scanVideoRef.current;
+    const canvas = scanCanvasRef.current;
+    canvas.width = video.videoWidth || 640;
+    canvas.height = video.videoHeight || 480;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const capturedPhoto = canvas.toDataURL('image/jpeg', 0.85);
 
     setScannedFacePhoto(capturedPhoto);
     await executeFaceVerification(capturedPhoto, false);
@@ -507,18 +517,41 @@ export default function App() {
     if (!photoData || !activeScheduleForScan) return;
     setIsMatchingFace(true);
     setMatchResult(null);
+    setAiStatusText('AI đang phân tích & trích xuất đặc trưng khuôn mặt...');
 
     try {
+      let aiResult;
+      if (forceFail) {
+        aiResult = {
+          ok: true,
+          matched: false,
+          liveFaceDetected: true,
+          distance: 0.82,
+          similarity: 34.5,
+          reason: 'Giả lập báo động: Khuôn mặt không khớp hồ sơ (34.5%)'
+        };
+      } else {
+        aiResult = await compareFacesWithAI(activeScheduleForScan.avatar_url, photoData);
+      }
+
+      setAiStatusText('Đang lưu kết quả xác thực AI lên máy chủ...');
+
       const res = await fetch(`${API_BASE}/schedules/${activeScheduleForScan.id}/face-match-verification`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           live_photo: photoData,
-          force_fail: forceFail
+          force_fail: forceFail,
+          ai_matched: aiResult.matched,
+          ai_similarity: aiResult.similarity,
+          ai_distance: aiResult.distance,
+          ai_reason: aiResult.reason,
+          live_face_detected: aiResult.liveFaceDetected
         })
       });
       const data = await res.json();
       setIsMatchingFace(false);
+      setAiStatusText('');
       setMatchResult(data);
 
       if (data.matched) {
@@ -536,7 +569,12 @@ export default function App() {
       }
     } catch (e) {
       setIsMatchingFace(false);
-      alert('Loi khi ket noi he thong AI quet mat!');
+      setAiStatusText('');
+      setMatchResult({
+        matched: false,
+        similarity: '0%',
+        message: 'Lỗi khi AI phân tích khuôn mặt: ' + (e.message || 'Vui lòng thử lại')
+      });
     }
   };
 
@@ -1609,20 +1647,38 @@ export default function App() {
                   </div>
 
                   {isMatchingFace && (
-                    <div className="absolute inset-0 bg-black/85 flex flex-col items-center justify-center space-y-2">
+                    <div className="absolute inset-0 bg-black/85 flex flex-col items-center justify-center space-y-2 p-2 text-center">
                       <div className="w-9 h-9 border-3 border-emerald-400 border-t-transparent rounded-full animate-spin"></div>
-                      <p className="text-xs font-bold text-emerald-300 animate-pulse">AI đang so khớp hồ sơ...</p>
+                      <p className="text-xs font-bold text-emerald-300 animate-pulse">{aiStatusText || 'AI FaceNet đang so khớp khuôn mặt thật...'}</p>
                     </div>
                   )}
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleAutoCaptureAndVerify}
-                  className="mt-2 w-full bg-emerald-600 hover:bg-emerald-500 text-white py-1.5 rounded-lg text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5 shadow"
-                >
-                  <ScanFace className="w-3.5 h-3.5" /> Quét Ngay & Mở Cam 24/24
-                </button>
+                {scannedFacePhoto ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setScannedFacePhoto(null);
+                      setMatchResult(null);
+                      setAutoScanCountdown(3);
+                      setIsAutoScanning(true);
+                      if (scanVideoRef.current && scanStream) {
+                        scanVideoRef.current.srcObject = scanStream;
+                      }
+                    }}
+                    className="mt-2 w-full bg-amber-600 hover:bg-amber-500 text-white py-1.5 rounded-lg text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5 shadow"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Quét Lại Khuôn Mặt
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleAutoCaptureAndVerify}
+                    className="mt-2 w-full bg-emerald-600 hover:bg-emerald-500 text-white py-1.5 rounded-lg text-xs font-bold cursor-pointer flex items-center justify-center gap-1.5 shadow"
+                  >
+                    <ScanFace className="w-3.5 h-3.5" /> Quét AI Ngay & Mở Cam 24/24
+                  </button>
+                )}
               </div>
             </div>
 
