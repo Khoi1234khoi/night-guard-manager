@@ -1,0 +1,11 @@
+﻿HUONG DAN MO TUONG LUA (WINDOWS FIREWALL) DE DIEN THOAI TRUY CAP & BAT CAMERA QUA IP
+
+Mo PowerShell bang quyen Administrator (Run as Administrator) va chay 2 lenh sau:
+
+netsh advfirewall firewall add rule name="Night Guard HTTP 5000" dir=in action=allow protocol=TCP localport=5000
+netsh advfirewall firewall add rule name="Night Guard HTTPS Camera 5443" dir=in action=allow protocol=TCP localport=5443
+
+Sau khi chay xong:
+- Mo tren dien thoai / may tinh khac cung Wi-Fi de BAT CAMERA:
+  https://192.168.1.44:5443
+  (Lan dau trinh duyet bao "Ket noi khong rieng tu" -> Bam "Nang cao / Advanced" -> Bam "Tiep tuc truy cap 192.168.1.44 (khong an toan)")
