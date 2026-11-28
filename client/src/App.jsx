@@ -1813,10 +1813,39 @@ export default function App() {
                     className="bg-emerald-700 hover:bg-emerald-800 text-white font-bold px-4 py-2 rounded-xl text-xs flex items-center space-x-1.5 cursor-pointer shadow-md transition"
                   >
                     <FileText className="w-4 h-4" />
-                    <span>+ Nhập Nhanh Cả Lớp</span>
+                    <span>+ Thêm Lớp Mới / Nhập Cả Lớp</span>
                   </button>
                 </div>
               )}
+            </div>
+
+            {/* Thanh lọc nhanh theo từng Lớp */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFilterClass('ALL')}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-bold cursor-pointer transition ${
+                  filterClass === 'ALL'
+                    ? 'bg-emerald-800 text-white shadow-sm'
+                    : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                Tất cả lớp ({students.length} HV)
+              </button>
+              {classes.map(cls => (
+                <button
+                  key={cls.unit}
+                  type="button"
+                  onClick={() => setFilterClass(cls.unit)}
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-bold cursor-pointer transition ${
+                    filterClass === cls.unit
+                      ? 'bg-emerald-700 text-white shadow-sm'
+                      : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  Lớp {cls.unit} ({cls.total_students} HV)
+                </button>
+              ))}
             </div>
 
             {/* Bảng danh sách học viên */}
@@ -1834,7 +1863,9 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {students.map(st => (
+                  {students
+                    .filter(st => filterClass === 'ALL' || st.unit === filterClass)
+                    .map(st => (
                     <tr key={st.id} className="hover:bg-slate-50/80 transition">
                       <td className="px-4 py-2.5">
                         <div 
@@ -2914,6 +2945,240 @@ export default function App() {
                 className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-sm font-semibold cursor-pointer shadow-sm transition"
               >
                 Gửi yêu cầu
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: THÊM / SỬA 1 HỌC VIÊN (CHO TRỰC BAN) */}
+      {showStudentModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!studentForm.full_name.trim() || !studentForm.unit.trim()) {
+                return alert('Vui lòng nhập Họ và tên học viên và Tên lớp!');
+              }
+              try {
+                const url = editingStudent
+                  ? `${API_BASE}/students/${editingStudent.id}`
+                  : `${API_BASE}/students`;
+                const method = editingStudent ? 'PUT' : 'POST';
+                const res = await fetch(url, {
+                  method,
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(studentForm)
+                });
+                const data = await res.json();
+                if (!res.ok) return alert('Lỗi: ' + (data.error || 'Không thể lưu học viên'));
+                alert(data.message || (editingStudent ? 'Đã cập nhật học viên!' : 'Đã thêm học viên thành công!'));
+                setShowStudentModal(false);
+                setEditingStudent(null);
+                fetchStudents();
+                fetchClasses();
+                fetchSchedules();
+              } catch (err) {
+                alert('Lỗi kết nối khi lưu học viên!');
+              }
+            }}
+            className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
+                <UserPlus className="w-5 h-5 text-emerald-700" />
+                {editingStudent ? 'Cập Nhật Thông Tin Học Viên' : 'Thêm Học Viên Mới'}
+              </h3>
+              <button type="button" onClick={() => setShowStudentModal(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Họ và tên học viên *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Ví dụ: Nguyễn Văn Minh"
+                  value={studentForm.full_name}
+                  onChange={(e) => setStudentForm({ ...studentForm, full_name: e.target.value })}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-emerald-500 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Tên lớp * (chọn lớp có sẵn hoặc gõ tên lớp mới)</label>
+                <input
+                  type="text"
+                  required
+                  list="existing-classes-datalist"
+                  placeholder="Ví dụ: B5D14, B6D14..."
+                  value={studentForm.unit}
+                  onChange={(e) => setStudentForm({ ...studentForm, unit: e.target.value })}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-emerald-500 outline-none"
+                />
+                <datalist id="existing-classes-datalist">
+                  {classes.map(c => (
+                    <option key={c.unit} value={c.unit} />
+                  ))}
+                </datalist>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Mã HV (để trống tự tạo)</label>
+                  <input
+                    type="text"
+                    placeholder="VD: HV201"
+                    value={studentForm.student_code}
+                    onChange={(e) => setStudentForm({ ...studentForm, student_code: e.target.value })}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-emerald-500 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Trạng thái gác</label>
+                  <select
+                    value={studentForm.exempt_status}
+                    onChange={(e) => setStudentForm({ ...studentForm, exempt_status: e.target.value })}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-emerald-500 outline-none"
+                  >
+                    <option value="ACTIVE">Sẵn sàng</option>
+                    <option value="EXEMPT">Miễn gác</option>
+                    <option value="TEMPORARY_OFF">Nghỉ tạm thời</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Phòng ở</label>
+                  <input
+                    type="text"
+                    placeholder="VD: P105E4"
+                    value={studentForm.room}
+                    onChange={(e) => setStudentForm({ ...studentForm, room: e.target.value })}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-emerald-500 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Số điện thoại</label>
+                  <input
+                    type="text"
+                    placeholder="VD: 0912345678"
+                    value={studentForm.phone}
+                    onChange={(e) => setStudentForm({ ...studentForm, phone: e.target.value })}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-emerald-500 outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowStudentModal(false)}
+                className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                className="px-5 py-2 bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg text-xs font-bold cursor-pointer shadow"
+              >
+                {editingStudent ? 'Lưu Thay Đổi' : 'Thêm Học Viên'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* MODAL: THÊM LỚP MỚI & NHẬP NHANH CẢ LỚP (CHO TRỰC BAN) */}
+      {showBatchAddModal && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!batchClassName.trim() || !batchNamesText.trim()) {
+                return alert('Vui lòng nhập Tên lớp và danh sách học viên!');
+              }
+              setBatchLoading(true);
+              try {
+                const res = await fetch(`${API_BASE}/students/batch-add`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    unit: batchClassName.trim(),
+                    student_names: batchNamesText
+                  })
+                });
+                const data = await res.json();
+                if (!res.ok) return alert('Lỗi: ' + (data.error || 'Không thể thêm lớp'));
+                alert(data.message);
+                setShowBatchAddModal(false);
+                setBatchClassName('');
+                setBatchNamesText('');
+                await fetchStudents();
+                await fetchClasses();
+              } catch (err) {
+                alert('Lỗi kết nối khi nhập danh sách lớp!');
+              } finally {
+                setBatchLoading(false);
+              }
+            }}
+            className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
+                <GraduationCap className="w-5 h-5 text-emerald-700" />
+                Thêm Lớp Mới &amp; Nhập Nhanh Danh Sách Cả Lớp
+              </h3>
+              <button type="button" onClick={() => setShowBatchAddModal(false)} className="text-slate-400 hover:text-slate-700 font-bold cursor-pointer">✕</button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">Tên lớp mới (hoặc tên lớp muốn thêm quân số) *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Ví dụ: B6D14, B7D14, C1D15..."
+                  value={batchClassName}
+                  onChange={(e) => setBatchClassName(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm font-semibold focus:ring-2 focus:ring-emerald-500 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Dán danh sách học viên (mỗi học viên 1 dòng) *
+                </label>
+                <p className="text-[11px] text-slate-500 mb-1.5">
+                  Chỉ cần dán cột Họ và tên (hệ thống tự cấp mã HV và tài khoản mật khẩu <b>123456</b>), hoặc định dạng: <code>Mã HV, Họ tên, Phòng, SĐT</code>
+                </p>
+                <textarea
+                  rows="8"
+                  required
+                  placeholder={"Nguyễn Văn An\nTrần Thị Bình\nLê Hoàng Cường\n..."}
+                  value={batchNamesText}
+                  onChange={(e) => setBatchNamesText(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm font-mono focus:ring-2 focus:ring-emerald-500 outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setShowBatchAddModal(false)}
+                className="px-4 py-2 border border-slate-300 rounded-lg text-xs font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
+              >
+                Hủy
+              </button>
+              <button
+                type="submit"
+                disabled={batchLoading}
+                className="px-5 py-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white rounded-lg text-xs font-bold cursor-pointer shadow"
+              >
+                {batchLoading ? 'Đang thêm lớp...' : 'Tạo Lớp & Thêm Danh Sách'}
               </button>
             </div>
           </form>
