@@ -546,7 +546,21 @@ const livePostFrames = {};
 // API: Vong gac hoac hoc vien phat stream frame (hoac cap nhat frame 24/24)
 app.post('/api/camera/stream/:postId', (req, res) => {
   const postId = parseInt(req.params.postId);
-  const { frame, detected_name, is_alert } = req.body;
+  const { frame, detected_name, is_alert, student_id, role } = req.body;
+
+  // Chặn học viên phát camera ở vọng không được phân công
+  if (role === 'STUDENT' || (student_id && role !== 'ADMIN')) {
+    if (!student_id) {
+      return res.status(403).json({ error: 'Bạn chỉ được phép mở camera tại vọng gác được phân công của mình!' });
+    }
+    const assigned = db.prepare(
+      'SELECT id FROM schedules WHERE student_id = ? AND post_id = ? LIMIT 1'
+    ).get(student_id, postId);
+    if (!assigned) {
+      return res.status(403).json({ error: 'Bạn chỉ được phép mở camera tại vọng gác được phân công của mình!' });
+    }
+  }
+
   if (frame) {
     livePostFrames[postId] = {
       frame,

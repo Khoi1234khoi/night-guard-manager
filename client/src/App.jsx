@@ -99,8 +99,30 @@ export default function App() {
   const isHttps = window.location.protocol === 'https:';
   const isHttpLan = window.location.protocol === 'http:' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
 
+  // Phân quyền camera: Admin được mở mọi vọng; Học viên chỉ được mở cam tại vọng được phân công của mình
+  const isAdmin = currentUser?.role === 'ADMIN';
+  const myAllowedPostIds = isAdmin
+    ? posts.map(p => Number(p.id))
+    : Array.from(new Set([
+        ...mySchedules.map(s => Number(s.post_id)),
+        ...schedules.filter(s => s.student_id === currentUser?.student_id).map(s => Number(s.post_id))
+      ]));
+  const canControlPostCamera = (postId) => isAdmin || myAllowedPostIds.includes(Number(postId));
+
+  useEffect(() => {
+    if (!isAdmin && myAllowedPostIds.length > 0 && !myAllowedPostIds.includes(Number(quickSelectPostId))) {
+      setQuickSelectPostId(myAllowedPostIds[0]);
+    }
+  }, [isAdmin, mySchedules, schedules, currentUser]);
+
   // Bật camera giám sát tại vọng và phát trực tiếp 24/24 lên hệ thống
   const startBroadcastForPost = async (postId, facingModeOverride) => {
+    if (!canControlPostCamera(postId)) {
+      const msg = 'Bạn chỉ được phép mở camera tại vọng gác được phân công của mình!';
+      setBroadcastError(msg);
+      alert(msg);
+      return;
+    }
     const targetFacing = facingModeOverride || cameraFacingMode;
     setBroadcastError('');
     // Dừng luồng cũ nếu đang chạy
@@ -156,15 +178,22 @@ export default function App() {
 
         const frame = canvas.toDataURL('image/jpeg', 0.55);
         try {
-          await fetch(`${API_BASE}/camera/stream/${postId}`, {
+          const streamRes = await fetch(`${API_BASE}/camera/stream/${postId}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               frame,
               detected_name: currentUser?.full_name || 'Camera Vọng Gác',
-              student_code: currentUser?.student_code || ''
+              student_code: currentUser?.student_code || '',
+              student_id: currentUser?.student_id || null,
+              role: currentUser?.role || 'STUDENT'
             })
           });
+          if (streamRes.status === 403) {
+            const errData = await streamRes.json().catch(() => ({}));
+            stopBroadcast();
+            setBroadcastError(errData.error || 'Bạn không có quyền mở camera tại vọng này!');
+          }
         } catch (err) {}
       }, 1000);
     } catch (err) {
@@ -234,7 +263,7 @@ export default function App() {
 
   useEffect(() => {
     if (currentUser) {
-      if (currentTab === 'schedules') {
+      if (currentTab === 'schedules' || currentTab === 'live-camera') {
         fetchSchedules();
         if (currentUser.role === 'STUDENT' && currentUser.student_id) {
           fetchMySchedules(currentUser.student_id);
@@ -396,6 +425,10 @@ export default function App() {
 
     // Quet mat tai vong - Tu dong dem nguoc 3s va nhan dien vao ca
   const openScanFaceModal = async (schedule) => {
+    if (currentUser?.role === 'STUDENT' && schedule.student_id !== currentUser.student_id) {
+      alert('Bạn chỉ được phép quét mặt và mở camera tại vọng gác của chính mình!');
+      return;
+    }
     setActiveScheduleForScan(schedule);
     setScannedFacePhoto(null);
     setMatchResult(null);
@@ -935,18 +968,24 @@ export default function App() {
                             </div>
 
                             <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-xs gap-1.5">
-                              <button
-                                onClick={() => openScanFaceModal(sc)}
-                                className={`flex-1 flex items-center justify-center space-x-1.5 px-3 py-2 rounded-lg font-semibold cursor-pointer transition shadow-xs ${
-                                  isMe ? 'bg-blue-600 hover:bg-blue-700 text-white' :
-                                  sc.verify_status === 'VERIFIED'
-                                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                                    : 'bg-emerald-800 hover:bg-emerald-700 text-white'
-                                }`}
-                              >
-                                <ScanFace className="w-4 h-4 text-emerald-200" />
-                                <span>{sc.snapshot_url ? 'Quét lại' : (isMe ? 'Nhận Ca Của Bạn' : 'Quét mặt vào ca')}</span>
-                              </button>
+                              {isAdmin || isMe ? (
+                                <button
+                                  onClick={() => openScanFaceModal(sc)}
+                                  className={`flex-1 flex items-center justify-center space-x-1.5 px-3 py-2 rounded-lg font-semibold cursor-pointer transition shadow-xs ${
+                                    isMe ? 'bg-blue-600 hover:bg-blue-700 text-white' :
+                                    sc.verify_status === 'VERIFIED'
+                                      ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                      : 'bg-emerald-800 hover:bg-emerald-700 text-white'
+                                  }`}
+                                >
+                                  <ScanFace className="w-4 h-4 text-emerald-200" />
+                                  <span>{sc.snapshot_url ? 'Quét lại' : (isMe ? 'Nhận Ca Của Bạn' : 'Quét mặt vào ca')}</span>
+                                </button>
+                              ) : (
+                                <span className="flex-1 text-center py-2 px-2 rounded-lg bg-slate-100 text-slate-400 font-medium select-none">
+                                  Ca của học viên khác
+                                </span>
+                              )}
 
                               <button
                                 onClick={() => {
@@ -994,41 +1033,49 @@ export default function App() {
 
               {/* Thanh bật nhanh Camera tại vọng */}
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <select
-                  value={quickSelectPostId}
-                  onChange={(e) => setQuickSelectPostId(Number(e.target.value))}
-                  className="bg-slate-800 text-white border border-slate-700 rounded-lg px-3 py-2 text-xs font-semibold outline-none focus:border-emerald-500"
-                >
-                  {posts.map(p => (
-                    <option key={p.id} value={p.id}>Vọng: {p.name}</option>
-                  ))}
-                </select>
+                {myAllowedPostIds.length > 0 ? (
+                  <>
+                    <select
+                      value={quickSelectPostId}
+                      onChange={(e) => setQuickSelectPostId(Number(e.target.value))}
+                      className="bg-slate-800 text-white border border-slate-700 rounded-lg px-3 py-2 text-xs font-semibold outline-none focus:border-emerald-500"
+                    >
+                      {posts.filter(p => canControlPostCamera(p.id)).map(p => (
+                        <option key={p.id} value={p.id}>Vọng: {p.name}</option>
+                      ))}
+                    </select>
 
-                <button
-                  type="button"
-                  onClick={toggleCameraFacingMode}
-                  className="bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 font-semibold px-3 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer transition"
-                  title="Chuyển đổi giữa Camera trước và Camera sau"
-                >
-                  <SwitchCamera className="w-4 h-4" />
-                  <span>{cameraFacingMode === 'user' ? 'Cam Trước' : 'Cam Sau'}</span>
-                </button>
+                    <button
+                      type="button"
+                      onClick={toggleCameraFacingMode}
+                      className="bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 font-semibold px-3 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer transition"
+                      title="Chuyển đổi giữa Camera trước và Camera sau"
+                    >
+                      <SwitchCamera className="w-4 h-4" />
+                      <span>{cameraFacingMode === 'user' ? 'Cam Trước' : 'Cam Sau'}</span>
+                    </button>
 
-                {broadcastingPostId ? (
-                  <button
-                    onClick={stopBroadcast}
-                    className="bg-red-600 hover:bg-red-700 text-white font-bold px-4 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer shadow-md transition"
-                  >
-                    <span className="w-2 h-2 rounded-full bg-white animate-pulse"></span>
-                    Tắt Camera Đang Phát ({posts.find(p => p.id === broadcastingPostId)?.name})
-                  </button>
+                    {broadcastingPostId ? (
+                      <button
+                        onClick={stopBroadcast}
+                        className="bg-red-600 hover:bg-red-700 text-white font-bold px-4 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer shadow-md transition"
+                      >
+                        <span className="w-2 h-2 rounded-full bg-white animate-pulse"></span>
+                        Tắt Camera Đang Phát ({posts.find(p => p.id === broadcastingPostId)?.name})
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => startBroadcastForPost(quickSelectPostId)}
+                        className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-4 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer shadow-md transition"
+                      >
+                        <Camera className="w-4 h-4" /> {isAdmin ? 'Mở Camera Giám Sát Tại Vọng Luôn' : 'Mở Cam Tại Vọng Của Bạn'}
+                      </button>
+                    )}
+                  </>
                 ) : (
-                  <button
-                    onClick={() => startBroadcastForPost(quickSelectPostId)}
-                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-4 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer shadow-md transition"
-                  >
-                    <Camera className="w-4 h-4" /> Mở Camera Giám Sát Tại Vọng Luôn
-                  </button>
+                  <span className="bg-slate-800 text-amber-300 border border-amber-500/40 px-3 py-2 rounded-lg font-medium">
+                    Bạn chưa được phân công vọng gác nên không thể mở camera
+                  </span>
                 )}
               </div>
             </div>
@@ -1125,20 +1172,26 @@ export default function App() {
 
                       {/* 2 nút điều khiển trực tiếp */}
                       <div className="flex items-center gap-1.5 pt-1">
-                        {isLocalBroadcasting ? (
-                          <button
-                            onClick={stopBroadcast}
-                            className="flex-1 bg-red-600 hover:bg-red-700 text-white py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition"
-                          >
-                            <Video className="w-3.5 h-3.5" /> Đang Phát (Tắt)
-                          </button>
+                        {canControlPostCamera(post.id) ? (
+                          isLocalBroadcasting ? (
+                            <button
+                              onClick={stopBroadcast}
+                              className="flex-1 bg-red-600 hover:bg-red-700 text-white py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition"
+                            >
+                              <Video className="w-3.5 h-3.5" /> Đang Phát (Tắt)
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => startBroadcastForPost(post.id)}
+                              className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition"
+                            >
+                              <Camera className="w-3.5 h-3.5" /> {isAdmin ? 'Mở Cam Vọng Này' : 'Mở Cam Vọng Của Bạn'}
+                            </button>
+                          )
                         ) : (
-                          <button
-                            onClick={() => startBroadcastForPost(post.id)}
-                            className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition"
-                          >
-                            <Camera className="w-3.5 h-3.5" /> Mở Cam Vọng Này
-                          </button>
+                          <span className="flex-1 bg-slate-800/80 text-slate-500 border border-slate-700/70 py-1.5 px-2 rounded-lg text-[11px] font-medium text-center select-none">
+                            Không thuộc vọng của bạn
+                          </span>
                         )}
                         <button
                           onClick={() => setSelectedLiveCamera(post)}
@@ -1571,12 +1624,16 @@ export default function App() {
                 <div className="text-center p-6 space-y-3">
                   <Video className="w-16 h-16 text-slate-600 mx-auto" />
                   <p className="text-sm font-mono text-slate-300 font-bold">VỌNG NÀY CHƯA BẬT CAMERA PHÁT TRỰC TIẾP</p>
-                  <button
-                    onClick={() => startBroadcastForPost(selectedLiveCamera.id)}
-                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-5 py-2.5 rounded-xl text-xs inline-flex items-center gap-2 cursor-pointer shadow-lg transition"
-                  >
-                    <Camera className="w-4 h-4" /> Bật Camera Giám Sát Tại Vọng Này Luôn
-                  </button>
+                  {canControlPostCamera(selectedLiveCamera.id) ? (
+                    <button
+                      onClick={() => startBroadcastForPost(selectedLiveCamera.id)}
+                      className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-5 py-2.5 rounded-xl text-xs inline-flex items-center gap-2 cursor-pointer shadow-lg transition"
+                    >
+                      <Camera className="w-4 h-4" /> Bật Camera Giám Sát Tại Vọng Này Luôn
+                    </button>
+                  ) : (
+                    <p className="text-xs text-amber-300">Bạn chỉ được phép mở camera tại vọng gác được phân công của mình.</p>
+                  )}
                 </div>
               )}
 
@@ -1609,13 +1666,15 @@ export default function App() {
                       <span>{cameraFacingMode === 'user' ? 'Cam Trước' : 'Cam Sau'}</span>
                     </button>
                   </>
-                ) : (
+                ) : canControlPostCamera(selectedLiveCamera.id) ? (
                   <button
                     onClick={() => startBroadcastForPost(selectedLiveCamera.id)}
                     className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg cursor-pointer flex items-center gap-1.5"
                   >
                     <Camera className="w-3.5 h-3.5" /> Bật Camera Vọng Này
                   </button>
+                ) : (
+                  <span className="text-amber-300 font-medium">Chỉ được mở camera tại vọng của bạn</span>
                 )}
               </div>
               <button
