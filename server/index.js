@@ -679,17 +679,43 @@ app.post('/api/camera/stream/:postId', async (req, res) => {
     const postId = parseInt(req.params.postId);
     const { frame, detected_name, is_alert, student_id, role } = req.body;
 
-    // Chặn học viên phát camera ở vọng không được phân công
+    // Chặn học viên phát camera ở vọng không phải ca trực hợp lệ của mình
     if (role === 'STUDENT' || (student_id && role !== 'ADMIN')) {
       if (!student_id) {
         return res.status(403).json({ error: 'Bạn chỉ được phép mở camera tại vọng gác được phân công của mình!' });
       }
-      const assigned = await db.get(
-        'SELECT id FROM schedules WHERE student_id = ? AND post_id = ? LIMIT 1',
+      // Lấy các ca của học viên tại vọng này (ưu tiên ca đã CHECKED_IN hoặc ca ngày hôm nay)
+      const studentSchedulesAtPost = await db.all(
+        `
+        SELECT sc.id, sc.date, sc.status, sh.start_time, sh.end_time
+        FROM schedules sc
+        JOIN shifts sh ON sc.shift_id = sh.id
+        WHERE sc.student_id = ? AND sc.post_id = ?
+        ORDER BY CASE WHEN sc.status = 'CHECKED_IN' THEN 0 ELSE 1 END, sc.date DESC
+        `,
         student_id, postId
       );
-      if (!assigned) {
+
+      if (studentSchedulesAtPost.length === 0) {
         return res.status(403).json({ error: 'Bạn chỉ được phép mở camera tại vọng gác được phân công của mình!' });
+      }
+
+      // Kiểm tra xem có ít nhất 1 ca đang CHECKED_IN hoặc đang trong ngày hôm nay tại vọng này không
+      const todayVN = new Date(Date.now() + 7 * 60 * 60 * 1000).toISOString().split('T')[0];
+      const hasValidShift = studentSchedulesAtPost.some(sc => {
+        if (sc.status === 'CHECKED_IN') return true;
+        if (sc.date === todayVN && sc.status !== 'COMPLETED') return true;
+        return false;
+      });
+      if (!hasValidShift) {
+        return res.status(403).json({ error: 'Bạn chỉ được phép mở camera tại đúng vọng của ca trực hôm nay!' });
+      }
+
+      // 1 học viên không thể đứng cùng lúc ở 2 vọng: xóa frame cũ của cùng student_id ở các vọng khác
+      for (const [pid, data] of Object.entries(livePostFrames)) {
+        if (Number(pid) !== postId && data && Number(data.student_id) === Number(student_id)) {
+          delete livePostFrames[pid];
+        }
       }
     }
 
@@ -701,6 +727,7 @@ app.post('/api/camera/stream/:postId', async (req, res) => {
         frame,
         updated_at: nowIso,
         detected_name: detected_name || null,
+        student_id: student_id || null,
         is_alert: !!is_alert
       };
 
@@ -724,6 +751,13 @@ app.post('/api/camera/stream/:postId', async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+// Tắt tín hiệu live của 1 vọng khi học viên dừng phát hoặc bàn giao ca
+app.post('/api/camera/stop/:postId', (req, res) => {
+  const postId = parseInt(req.params.postId);
+  delete livePostFrames[postId];
+  res.json({ success: true });
 });
 
 app.get('/api/camera/live-feeds', async (req, res) => {

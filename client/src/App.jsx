@@ -122,14 +122,27 @@ export default function App() {
   const isHttps = window.location.protocol === 'https:';
   const isHttpLan = window.location.protocol === 'http:' && window.location.hostname !== 'localhost' && window.location.hostname !== '127.0.0.1';
 
-  // Phân quyền camera: Trực ban (ADMIN) chỉ xem & lưu bằng chứng; Học viên chỉ được mở cam tại vọng của mình
+  // Phân quyền camera: Trực ban (ADMIN) chỉ xem & lưu bằng chứng;
+  // Học viên CHỈ được mở cam tại đúng 1 vọng của ca trực hiện tại (ưu tiên ca đã CHECKED_IN, sau đó đến ca sắp tới trong ngày hôm nay)
   const isAdmin = currentUser?.role === 'ADMIN';
-  const myAllowedPostIds = isAdmin
-    ? []
-    : Array.from(new Set([
-        ...mySchedules.map(s => Number(s.post_id)),
-        ...schedules.filter(s => s.student_id === currentUser?.student_id).map(s => Number(s.post_id))
-      ]));
+  const myActiveSchedule = (() => {
+    if (isAdmin || !currentUser?.student_id) return null;
+    const todayStr = new Date().toISOString().split('T')[0];
+    const allMine = [
+      ...schedules.filter(s => s.student_id === currentUser.student_id),
+      ...mySchedules.filter(s => s.student_id === currentUser.student_id)
+    ];
+    // Ưu tiên 1: Ca đang CHECKED_IN
+    const checkedIn = allMine.find(s => s.status === 'CHECKED_IN');
+    if (checkedIn) return checkedIn;
+    // Ưu tiên 2: Ca sớm nhất của ngày hôm nay chưa COMPLETED
+    const todayPending = allMine
+      .filter(s => s.date === todayStr && s.status !== 'COMPLETED')
+      .sort((a, b) => (a.order_index || 0) - (b.order_index || 0))[0];
+    if (todayPending) return todayPending;
+    return null;
+  })();
+  const myAllowedPostIds = myActiveSchedule ? [Number(myActiveSchedule.post_id)] : [];
   const canControlPostCamera = (postId) => !isAdmin && myAllowedPostIds.includes(Number(postId));
 
   useEffect(() => {
@@ -234,6 +247,7 @@ export default function App() {
   };
 
   const stopBroadcast = () => {
+    const prevPostId = broadcastingPostId;
     if (broadcastIntervalRef.current) {
       clearInterval(broadcastIntervalRef.current);
       broadcastIntervalRef.current = null;
@@ -243,6 +257,9 @@ export default function App() {
       setBroadcastStream(null);
     }
     setBroadcastingPostId(null);
+    if (prevPostId) {
+      fetch(`${API_BASE}/camera/stop/${prevPostId}`, { method: 'POST' }).catch(() => {});
+    }
   };
 
   useEffect(() => {
@@ -1507,8 +1524,13 @@ export default function App() {
             {/* Lưới 7 Camera 24/24 */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {posts.map(post => {
-                const currentGuard = schedules.find(s => s.post_id === post.id);
+                // Ưu tiên hiển thị ca đang CHECKED_IN tại vọng, hoặc ca khớp với người đang phát cam, sau đó mới tới ca đầu tiên
+                const postSchedules = schedules.filter(s => s.post_id === post.id);
                 const liveStreamData = liveFeeds[post.id];
+                const currentGuard =
+                  postSchedules.find(s => s.status === 'CHECKED_IN') ||
+                  (liveStreamData?.student_id ? postSchedules.find(s => Number(s.student_id) === Number(liveStreamData.student_id)) : null) ||
+                  postSchedules[0];
                 const isLocalBroadcasting = broadcastingPostId === post.id && !!broadcastStream;
                 const displayImage = liveStreamData?.frame || currentGuard?.snapshot_url;
                 const isLiveRecent = liveStreamData?.updated_at && (Date.now() - new Date(liveStreamData.updated_at).getTime() < 10000);
@@ -1568,8 +1590,13 @@ export default function App() {
                           )}
                         </div>
                         <p className="font-bold text-slate-100 text-sm mt-0.5 truncate">
-                          {currentGuard ? currentGuard.full_name : 'Chưa phân công ca'}
+                          {currentGuard ? `${currentGuard.full_name} (${currentGuard.shift_name})` : 'Chưa phân công ca'}
                         </p>
+                        {liveStreamData?.detected_name && (
+                          <p className="text-[11px] text-emerald-400 truncate">
+                            Đang phát cam: <b>{liveStreamData.detected_name}</b>
+                          </p>
+                        )}
                       </div>
 
                       {/* Nút điều khiển trực tiếp */}
