@@ -590,8 +590,10 @@ app.post('/api/schedules/:id/face-match-verification', async (req, res) => {
   }
 });
 
-// ==================== 5. CAMERA TRỰC TIẾP 24/24 & ĐỔI CA GÁC ====================
+// ==================== 5. CAMERA TRỰC TIẾP 24/24, LƯU BẰNG CHỨNG & ĐỔI CA GÁC ====================
 const livePostFrames = {};
+const lastEvidenceSavedAt = {};
+const AUTO_EVIDENCE_INTERVAL_MS = 5 * 60 * 1000; // Tự động lưu 1 ảnh bằng chứng mỗi 5 phút
 
 app.post('/api/camera/stream/:postId', async (req, res) => {
   try {
@@ -612,15 +614,34 @@ app.post('/api/camera/stream/:postId', async (req, res) => {
       }
     }
 
+    let evidenceSaved = false;
     if (frame) {
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
       livePostFrames[postId] = {
         frame,
-        updated_at: new Date().toISOString(),
+        updated_at: nowIso,
         detected_name: detected_name || null,
         is_alert: !!is_alert
       };
+
+      // Tự động lưu ảnh bằng chứng định kỳ mỗi 5 phút khi camera đang mở
+      if (!lastEvidenceSavedAt[postId] || (nowMs - lastEvidenceSavedAt[postId]) >= AUTO_EVIDENCE_INTERVAL_MS) {
+        lastEvidenceSavedAt[postId] = nowMs;
+        const today = nowIso.split('T')[0];
+        const activeSchedule = await db.get(
+          "SELECT id FROM schedules WHERE post_id = ? AND date = ? AND status = 'CHECKED_IN' ORDER BY id DESC LIMIT 1",
+          postId, today
+        );
+        const note = `Tự động lưu bằng chứng giám sát 24/24 (${detected_name || 'Camera vọng gác'})`;
+        await db.run(
+          'INSERT INTO camera_logs (post_id, schedule_id, snapshot_data, detected_person, captured_at, notes) VALUES (?, ?, ?, ?, ?, ?)',
+          postId, activeSchedule ? activeSchedule.id : null, frame, is_alert ? 0 : 1, nowIso, note
+        );
+        evidenceSaved = true;
+      }
     }
-    res.json({ success: true });
+    res.json({ success: true, evidenceSaved });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -629,14 +650,106 @@ app.post('/api/camera/stream/:postId', async (req, res) => {
 app.get('/api/camera/live-feeds', async (req, res) => {
   try {
     const posts = await db.all('SELECT id, name, location_desc, camera_status FROM posts ORDER BY id');
-    const feeds = posts.map(p => ({
-      postId: p.id,
-      postName: p.name,
-      locationDesc: p.location_desc,
-      status: p.camera_status || 'ONLINE',
-      stream: livePostFrames[p.id] || null
-    }));
+    const today = new Date().toISOString().split('T')[0];
+    const activeCheckedIn = await db.all(
+      "SELECT DISTINCT post_id FROM schedules WHERE date = ? AND status = 'CHECKED_IN'",
+      today
+    );
+    const activePostSet = new Set(activeCheckedIn.map(r => Number(r.post_id)));
+    const nowMs = Date.now();
+
+    const feeds = posts.map(p => {
+      const stream = livePostFrames[p.id] || null;
+      const lastSeenSec = stream?.updated_at
+        ? Math.floor((nowMs - new Date(stream.updated_at).getTime()) / 1000)
+        : null;
+      const isDutyActive = activePostSet.has(Number(p.id));
+      const signalLost = isDutyActive && (lastSeenSec === null || lastSeenSec > 30);
+
+      return {
+        postId: p.id,
+        postName: p.name,
+        locationDesc: p.location_desc,
+        status: p.camera_status || 'ONLINE',
+        stream,
+        lastSeenSec,
+        isDutyActive,
+        signalLost
+      };
+    });
     res.json(feeds);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Lấy kho ảnh bằng chứng giám sát hậu kiểm
+app.get('/api/camera/evidence', async (req, res) => {
+  try {
+    const { post_id, limit = 60 } = req.query;
+    const maxLimit = Math.min(200, Math.max(1, parseInt(limit) || 60));
+    let sql = `
+      SELECT cl.id, cl.post_id, cl.schedule_id, cl.snapshot_data, cl.detected_person, cl.captured_at, cl.notes,
+             p.name as post_name,
+             s.full_name as student_name, s.student_code, s.unit,
+             sh.name as shift_name
+      FROM camera_logs cl
+      JOIN posts p ON cl.post_id = p.id
+      LEFT JOIN schedules sc ON cl.schedule_id = sc.id
+      LEFT JOIN students s ON sc.student_id = s.id
+      LEFT JOIN shifts sh ON sc.shift_id = sh.id
+    `;
+    const params = [];
+    if (post_id && post_id !== 'ALL') {
+      sql += ' WHERE cl.post_id = ?';
+      params.push(parseInt(post_id));
+    }
+    sql += ' ORDER BY cl.id DESC LIMIT ?';
+    params.push(maxLimit);
+
+    const rows = await db.all(sql, ...params);
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Trực ban chụp lưu bằng chứng thủ công ngay lập tức từ luồng live
+app.post('/api/camera/evidence/capture', async (req, res) => {
+  try {
+    const { post_id, note, captured_by } = req.body;
+    const postId = parseInt(post_id);
+    const live = livePostFrames[postId];
+    if (!live || !live.frame) {
+      return res.status(400).json({ error: 'Vọng này hiện chưa có hình ảnh camera trực tiếp để lưu bằng chứng!' });
+    }
+
+    const nowIso = new Date().toISOString();
+    const today = nowIso.split('T')[0];
+    const activeSchedule = await db.get(
+      "SELECT id FROM schedules WHERE post_id = ? AND date = ? AND status = 'CHECKED_IN' ORDER BY id DESC LIMIT 1",
+      postId, today
+    );
+    const finalNote = (note && note.trim())
+      ? `${note.trim()} (Lưu bởi ${captured_by || 'Trực ban'})`
+      : `Trực ban chụp lưu bằng chứng giám sát (${captured_by || 'Admin'})`;
+
+    const newId = await db.insert(
+      'INSERT INTO camera_logs (post_id, schedule_id, snapshot_data, detected_person, captured_at, notes) VALUES (?, ?, ?, 1, ?, ?)',
+      postId, activeSchedule ? activeSchedule.id : null, live.frame, nowIso, finalNote
+    );
+
+    res.json({ success: true, id: newId, captured_at: nowIso, message: 'Đã chụp và lưu bằng chứng giám sát thành công!' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Xóa 1 ảnh bằng chứng cũ (Admin)
+app.delete('/api/camera/evidence/:id', async (req, res) => {
+  try {
+    await db.run('DELETE FROM camera_logs WHERE id = ?', req.params.id);
+    res.json({ success: true, message: 'Đã xóa ảnh bằng chứng' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

@@ -81,9 +81,15 @@ export default function App() {
   const scanCanvasRef = useRef(null);
   const [scanStream, setScanStream] = useState(null);
 
-  // Camera trực tiếp 24/24 tại vọng
+  // Camera trực tiếp 24/24 tại vọng & Kho bằng chứng hậu kiểm
   const [selectedLiveCamera, setSelectedLiveCamera] = useState(null);
   const [liveFeeds, setLiveFeeds] = useState({});
+  const [liveFeedMeta, setLiveFeedMeta] = useState({});
+  const [evidenceLogs, setEvidenceLogs] = useState([]);
+  const [evidencePostFilter, setEvidencePostFilter] = useState('ALL');
+  const [selectedEvidence, setSelectedEvidence] = useState(null);
+  const [alertSoundEnabled, setAlertSoundEnabled] = useState(true);
+  const lastBeepRef = useRef(0);
   const [autoScanCountdown, setAutoScanCountdown] = useState(null);
   const [isAutoScanning, setIsAutoScanning] = useState(false);
   const [broadcastingPostId, setBroadcastingPostId] = useState(null);
@@ -242,16 +248,78 @@ export default function App() {
     fetchInitialData();
   }, []);
 
+  const playAlertBeep = () => {
+    const now = Date.now();
+    if (!alertSoundEnabled || now - lastBeepRef.current < 8000) return;
+    lastBeepRef.current = now;
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 880;
+      gain.gain.value = 0.08;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.25);
+    } catch (e) {}
+  };
+
+  const fetchEvidenceLogs = async (postFilter = evidencePostFilter) => {
+    try {
+      const q = postFilter && postFilter !== 'ALL' ? `?post_id=${postFilter}&limit=60` : '?limit=60';
+      const res = await fetch(`${API_BASE}/camera/evidence${q}`);
+      if (res.ok) {
+        setEvidenceLogs(await res.json());
+      }
+    } catch (e) {}
+  };
+
+  const captureEvidenceNow = async (post) => {
+    try {
+      const res = await fetch(`${API_BASE}/camera/evidence/capture`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          post_id: post.id,
+          captured_by: currentUser?.full_name || 'Trực ban'
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) return alert(data.error || 'Không thể lưu bằng chứng!');
+      alert(`Đã lưu ảnh bằng chứng tại ${post.name}!`);
+      fetchEvidenceLogs();
+    } catch (e) {
+      alert('Lỗi khi lưu bằng chứng!');
+    }
+  };
+
   const fetchLiveFeeds = async () => {
     try {
       const res = await fetch(`${API_BASE}/camera/live-feeds`);
       if (res.ok) {
         const data = await res.json();
         const map = {};
+        const meta = {};
+        let hasSignalAlert = false;
         data.forEach(item => {
           map[item.postId] = item.stream;
+          meta[item.postId] = {
+            lastSeenSec: item.lastSeenSec,
+            isDutyActive: item.isDutyActive,
+            signalLost: item.signalLost,
+            postName: item.postName
+          };
+          if (item.signalLost) hasSignalAlert = true;
         });
         setLiveFeeds(map);
+        setLiveFeedMeta(meta);
+        if (hasSignalAlert && currentUser?.role === 'ADMIN') {
+          playAlertBeep();
+        }
       }
     } catch (e) {}
   };
@@ -270,6 +338,9 @@ export default function App() {
         if (currentUser.role === 'STUDENT' && currentUser.student_id) {
           fetchMySchedules(currentUser.student_id);
         }
+      }
+      if (currentTab === 'live-camera') {
+        fetchEvidenceLogs(evidencePostFilter);
       }
       if (currentTab === 'students') {
         fetchStudents();
@@ -1140,6 +1211,42 @@ export default function App() {
               </div>
             )}
 
+            {/* Cảnh báo mất tín hiệu Camera hoặc AI phát hiện sai người */}
+            {(() => {
+              const lostPosts = Object.values(liveFeedMeta).filter(m => m.signalLost);
+              const alertSchedules = schedules.filter(s => s.verify_status === 'ABSENT_ALERT');
+              if (lostPosts.length === 0 && alertSchedules.length === 0) return null;
+              return (
+                <div className="bg-red-950 border-2 border-red-500 text-red-100 p-4 rounded-2xl shadow-lg flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <AlertTriangle className="w-6 h-6 text-red-400 flex-shrink-0 animate-bounce" />
+                    <div className="text-xs space-y-1">
+                      <p className="font-bold text-sm text-white uppercase">Cảnh Báo Giám Sát Trực Đêm!</p>
+                      {lostPosts.length > 0 && (
+                        <p>
+                          <b>Mất tín hiệu Camera (&gt;30s) dù đang trong ca:</b>{' '}
+                          <span className="text-amber-300 font-bold">{lostPosts.map(p => p.postName).join(', ')}</span>
+                        </p>
+                      )}
+                      {alertSchedules.length > 0 && (
+                        <p>
+                          <b>AI phát hiện sai khuôn mặt:</b>{' '}
+                          <span className="text-red-300 font-bold">{alertSchedules.map(s => `${s.post_name} (${s.full_name})`).join(', ')}</span>
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAlertSoundEnabled(v => !v)}
+                    className="bg-red-800 hover:bg-red-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    {alertSoundEnabled ? '🔊 Đang bật còi cảnh báo' : '🔇 Đã tắt còi'}
+                  </button>
+                </div>
+              );
+            })()}
+
             {/* Lưới 7 Camera 24/24 */}
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {posts.map(post => {
@@ -1231,6 +1338,15 @@ export default function App() {
                             Không thuộc vọng của bạn
                           </span>
                         )}
+                        {isAdmin && liveStreamData?.frame && (
+                          <button
+                            onClick={() => captureEvidenceNow(post)}
+                            className="bg-amber-600 hover:bg-amber-500 text-white py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer transition"
+                            title="Chụp lưu ảnh bằng chứng ngay lập tức"
+                          >
+                            <Download className="w-3.5 h-3.5" /> Lưu
+                          </button>
+                        )}
                         <button
                           onClick={() => setSelectedLiveCamera(post)}
                           className="bg-slate-800 hover:bg-slate-700 text-slate-200 py-1.5 px-2.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer border border-slate-700 transition"
@@ -1244,6 +1360,122 @@ export default function App() {
                 );
               })}
             </div>
+
+            {/* KHO ẢNH BẰNG CHỨNG GIÁM SÁT HẬU KIỂM (TỰ ĐỘNG LƯU MỖI 5 PHÚT + LƯU THỦ CÔNG) */}
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                <div>
+                  <h4 className="font-bold text-slate-900 text-base flex items-center gap-2">
+                    <Image className="w-5 h-5 text-emerald-700" />
+                    Kho Ảnh Bằng Chứng Giám Sát Hậu Kiểm ({evidenceLogs.length} ảnh)
+                  </h4>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Hệ thống tự động lưu ảnh bằng chứng khi AI quét mặt vào ca, mỗi 5 phút trong suốt ca trực và khi trực ban bấm nút Lưu.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 text-xs">
+                  <select
+                    value={evidencePostFilter}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setEvidencePostFilter(val);
+                      fetchEvidenceLogs(val);
+                    }}
+                    className="border border-slate-300 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-700 bg-white"
+                  >
+                    <option value="ALL">Tất cả 7 vọng gác</option>
+                    {posts.map(p => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => fetchEvidenceLogs(evidencePostFilter)}
+                    className="bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Làm mới
+                  </button>
+                </div>
+              </div>
+
+              {evidenceLogs.length === 0 ? (
+                <div className="text-center py-8 text-slate-400 text-xs">
+                  Chưa có ảnh bằng chứng nào được lưu. Khi học viên quét mặt vào ca hoặc bật camera vọng, ảnh bằng chứng sẽ tự động lưu tại đây.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5">
+                  {evidenceLogs.map(log => (
+                    <div key={log.id} className={`rounded-xl overflow-hidden border shadow-xs flex flex-col justify-between ${log.detected_person === 0 ? 'border-red-300 bg-red-50/40' : 'border-slate-200 bg-slate-50'}`}>
+                      <div
+                        className="relative aspect-video bg-black cursor-pointer overflow-hidden group"
+                        onClick={() => setSelectedEvidence(log)}
+                      >
+                        {log.snapshot_data ? (
+                          <img src={log.snapshot_data} alt="Bằng chứng" className="w-full h-full object-cover group-hover:scale-105 transition" />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-slate-500 text-xs">Không có ảnh</div>
+                        )}
+                        <span className={`absolute top-2 left-2 text-[10px] font-bold px-2 py-0.5 rounded ${log.detected_person === 0 ? 'bg-red-600 text-white' : 'bg-emerald-700 text-white'}`}>
+                          {log.post_name}
+                        </span>
+                        <span className="absolute bottom-1.5 right-1.5 bg-black/75 text-white text-[10px] font-mono px-1.5 py-0.5 rounded">
+                          {log.captured_at ? new Date(log.captured_at).toLocaleString('vi-VN') : ''}
+                        </span>
+                      </div>
+
+                      <div className="p-2.5 text-xs space-y-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="font-bold text-slate-800 truncate">
+                            {log.student_name ? `${log.student_name} (${log.student_code})` : 'Ảnh giám sát tại vọng'}
+                          </span>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!window.confirm('Xóa ảnh bằng chứng này?')) return;
+                                await fetch(`${API_BASE}/camera/evidence/${log.id}`, { method: 'DELETE' });
+                                fetchEvidenceLogs(evidencePostFilter);
+                              }}
+                              className="text-slate-400 hover:text-red-600 p-1 cursor-pointer"
+                              title="Xóa ảnh bằng chứng"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <p className={`text-[11px] line-clamp-2 ${log.detected_person === 0 ? 'text-red-700 font-semibold' : 'text-slate-600'}`}>
+                          {log.notes || 'Bằng chứng trực gác'}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* MODAL XEM PHÓNG TO ẢNH BẰNG CHỨNG */}
+            {selectedEvidence && (
+              <div className="fixed inset-0 z-50 bg-black/90 backdrop-blur-sm flex items-center justify-center p-4" onClick={() => setSelectedEvidence(null)}>
+                <div className="bg-slate-900 rounded-2xl max-w-2xl w-full p-5 text-white border border-slate-700 space-y-3" onClick={(e) => e.stopPropagation()}>
+                  <div className="flex items-center justify-between border-b border-slate-800 pb-2">
+                    <div>
+                      <h4 className="font-bold text-sm">Bằng Chứng Giám Sát — {selectedEvidence.post_name}</h4>
+                      <p className="text-xs text-slate-400 font-mono">
+                        {selectedEvidence.captured_at ? new Date(selectedEvidence.captured_at).toLocaleString('vi-VN') : ''}
+                        {selectedEvidence.student_name ? ` • ${selectedEvidence.student_name} (${selectedEvidence.student_code})` : ''}
+                      </p>
+                    </div>
+                    <button onClick={() => setSelectedEvidence(null)} className="text-slate-400 hover:text-white font-bold text-lg cursor-pointer">✕</button>
+                  </div>
+                  <div className="bg-black rounded-xl overflow-hidden border border-slate-700">
+                    <img src={selectedEvidence.snapshot_data} alt="Evidence full" className="w-full max-h-[65vh] object-contain mx-auto" />
+                  </div>
+                  <p className="text-xs text-slate-300 bg-slate-800 p-3 rounded-lg">{selectedEvidence.notes}</p>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
