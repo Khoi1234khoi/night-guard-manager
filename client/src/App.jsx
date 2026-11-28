@@ -4,7 +4,7 @@ import {
   Plus, Trash2, Edit3, CheckCircle, Clock, MapPin, 
   AlertCircle, ShieldCheck, RefreshCw, Camera, Video, AlertTriangle, ShieldAlert,
   Upload, Sparkles, UserCheck, Eye, Radio, Maximize2, UserPlus, ScanFace, Image,
-  GraduationCap, Layers, Filter, FileText, LogIn, LogOut, Key, User, Globe, SwitchCamera
+  GraduationCap, Layers, Filter, FileText, LogIn, LogOut, Key, User, Globe, SwitchCamera, Database, Download
 } from 'lucide-react';
 
 const API_BASE = import.meta.env.VITE_API_BASE || '/api';
@@ -1459,6 +1459,87 @@ export default function App() {
                 </div>
               </div>
             </div>
+
+            {/* QUẢN LÝ LƯU TRỮ DỮ LIỆU VĨNH VIỄN & SAO LƯU / KHÔI PHỤC */}
+            {isAdmin && (
+              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+                  <div className="flex items-start gap-3">
+                    <div className={`p-3 rounded-xl ${stats.persistent ? 'bg-emerald-50 text-emerald-600' : 'bg-amber-50 text-amber-600'}`}>
+                      <Database className="w-6 h-6" />
+                    </div>
+                    <div>
+                      <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
+                        Lưu Trữ Dữ Liệu Hệ Thống
+                        {stats.persistent ? (
+                          <span className="text-[11px] bg-emerald-100 text-emerald-700 font-bold px-2.5 py-0.5 rounded-full">
+                            PostgreSQL Vĩnh Viễn
+                          </span>
+                        ) : (
+                          <span className="text-[11px] bg-amber-100 text-amber-800 font-bold px-2.5 py-0.5 rounded-full">
+                            SQLite Tạm Thời (Cần gắn DATABASE_URL trên Render)
+                          </span>
+                        )}
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-1">
+                        {stats.persistent
+                          ? 'Dữ liệu học viên, ảnh khuôn mặt, lịch gác và nhật ký camera đang được lưu an toàn vĩnh viễn trên PostgreSQL.'
+                          : 'Đang dùng SQLite cục bộ. Trên Render Free dữ liệu sẽ reset khi máy chủ khởi động lại — hãy gắn DATABASE_URL (Neon/Supabase) hoặc tải bản sao lưu bên dưới.'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <a
+                    href={`${API_BASE}/backup/export`}
+                    className="inline-flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold px-4 py-2.5 rounded-xl text-xs shadow-sm transition"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Tải Bản Sao Lưu Toàn Bộ (.JSON)</span>
+                  </a>
+
+                  <label className="inline-flex items-center gap-2 bg-slate-800 hover:bg-slate-900 text-white font-semibold px-4 py-2.5 rounded-xl text-xs shadow-sm cursor-pointer transition">
+                    <Upload className="w-4 h-4" />
+                    <span>Khôi Phục Từ File Sao Lưu (.JSON)</span>
+                    <input
+                      type="file"
+                      accept="application/json,.json"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        if (!window.confirm('Khôi phục sẽ ghi đè dữ liệu hiện tại bằng file sao lưu. Tiếp tục?')) {
+                          e.target.value = '';
+                          return;
+                        }
+                        try {
+                          const text = await file.text();
+                          const json = JSON.parse(text);
+                          const res = await fetch(`${API_BASE}/backup/import`, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(json)
+                          });
+                          const data = await res.json();
+                          if (res.ok) {
+                            alert(data.message || 'Khôi phục dữ liệu thành công!');
+                            fetchInitialData();
+                            fetchStats();
+                          } else {
+                            alert('Lỗi: ' + (data.error || 'Không thể khôi phục'));
+                          }
+                        } catch (err) {
+                          alert('File sao lưu không đúng định dạng JSON!');
+                        } finally {
+                          e.target.value = '';
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </main>
